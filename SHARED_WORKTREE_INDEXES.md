@@ -1797,9 +1797,12 @@ below. Each verification page and each deletion step counts against
 `max_pages`, and verified bytes count against `max_delete_bytes`. The
 verification context survives between passes until it has been idle for
 `cursor_lifetime_ms` or the policy or allocation version changes, so a pass
-that ends mid-verification reclaims nothing and the next pass resumes it. Each
-deletion step then costs two FULL-sync catalog commits and a file sync,
-whatever its length. `chunk_bytes` does not widen the crash window, because
+that ends mid-verification reclaims nothing and the next pass resumes it.
+On Windows and Linux, each credited truncation renews that idle deadline for
+the retained proof: deleting a member can take longer than `cursor_lifetime_ms`
+in total without rereading its prefix. Each deletion step then costs two
+FULL-sync catalog commits and a file sync, whatever its length.
+`chunk_bytes` does not widen the crash window, because
 every step first journals its exact block-aligned target length. To drain large
 stages sooner, raise `chunk_bytes` up to `max_delete_bytes`, raise
 `max_duration_ms` (for example to 1000) together with `max_pages` (for example

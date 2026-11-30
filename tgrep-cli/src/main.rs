@@ -810,8 +810,9 @@ enum Command {
 
     /// Search for a pattern.
     Search {
-        /// The regex pattern to search for.
-        pattern: String,
+        /// The regex pattern to search for. Omitted when patterns are given
+        /// with -e/--regexp or -f/--file.
+        pattern: Option<String>,
 
         /// Root directories or files to search.
         #[arg(value_name = "PATH", num_args = 0..)]
@@ -916,6 +917,20 @@ impl Cli {
             scope = subcommand;
         }
         cli.resolve_ordered_args(&matches, &args);
+        // `-e`/`-f` are global, so a parent command's patterns satisfy
+        // `search` too. Clap validates each scope on its own, so the
+        // positional pattern can only be required once all scopes are read.
+        if let Some(Command::Search { pattern: None, .. }) = cli.command
+            && cli.pattern_sources.is_empty()
+        {
+            return Err(command
+                .find_subcommand_mut("search")
+                .expect("search subcommand exists")
+                .error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "the following required arguments were not provided:\n  <PATTERN>",
+                ));
+        }
         Ok(cli)
     }
 
@@ -1522,7 +1537,7 @@ fn run_cli() {
             ref pattern,
             ref paths,
         }) => {
-            let (pattern, paths) = cli.split_pattern_and_paths(Some(pattern), paths);
+            let (pattern, paths) = cli.split_pattern_and_paths(pattern.as_ref(), paths);
             run_search(&cli, pattern, &paths, &resolved)
         }
         Some(Command::Status { path }) => {
@@ -1803,6 +1818,40 @@ mod tests {
             let cli = parse(&args).unwrap();
             assert_eq!(cli.pattern_sources, expected, "{args:?}");
         }
+    }
+
+    #[test]
+    fn search_subcommand_pattern_is_optional_with_regexp_or_file() {
+        for (args, expected_paths) in [
+            (vec!["search", "-e", "foo"], vec![]),
+            (vec!["search", "-f", "a"], vec![]),
+            (vec!["-e", "foo", "search"], vec![]),
+            (vec!["-f", "a", "search"], vec![]),
+            (vec!["search", "-e", "foo", "data"], vec!["data"]),
+            (
+                vec!["search", "-e", "foo", "--", "data", "more"],
+                vec!["data", "more"],
+            ),
+        ] {
+            let cli = parse(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let Some(Command::Search {
+                ref pattern,
+                ref paths,
+            }) = cli.command
+            else {
+                panic!("{args:?} did not parse as `search`");
+            };
+            let (pattern, paths) = cli.split_pattern_and_paths(pattern.as_ref(), paths);
+            assert_eq!(pattern, "", "{args:?}");
+            assert_eq!(paths, expected_paths, "{args:?}");
+        }
+        let error = parse(&["search"])
+            .err()
+            .expect("a pattern is still required");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

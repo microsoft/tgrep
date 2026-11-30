@@ -9245,3 +9245,36 @@ fn indexed_backreference_still_returns_every_match() {
         "an unrelaxable pattern still sees every file: {out}"
     );
 }
+
+/// Like ripgrep, `search` takes its patterns from -e/-f alone, given on either
+/// side of the subcommand, and then searches the current directory.
+#[test]
+fn search_subcommand_accepts_patterns_from_regexp_or_file_without_positional() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.txt"), "foo\nbar\n").unwrap();
+    let patterns = dir.path().join("patterns");
+    fs::write(&patterns, "foo\n").unwrap();
+    let patterns = patterns.to_str().unwrap();
+    for args in [
+        vec!["search", "-e", "foo"],
+        vec!["search", "-f", patterns],
+        vec!["-e", "foo", "search"],
+        vec!["-f", patterns, "search"],
+    ] {
+        tgrep()
+            .current_dir(&root)
+            .args(["--no-index", "--no-heading"])
+            .args(&args)
+            .assert()
+            .success()
+            .stdout("a.txt:foo\n");
+    }
+    tgrep()
+        .current_dir(&root)
+        .args(["--no-index", "search"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("<PATTERN>"));
+}

@@ -1797,9 +1797,12 @@ below. Each verification page and each deletion step counts against
 `max_pages`, and verified bytes count against `max_delete_bytes`. The
 verification context survives between passes until it has been idle for
 `cursor_lifetime_ms` or the policy or allocation version changes, so a pass
-that ends mid-verification reclaims nothing and the next pass resumes it. Each
-deletion step then costs two FULL-sync catalog commits and a file sync,
-whatever its length. `chunk_bytes` does not widen the crash window, because
+that ends mid-verification reclaims nothing and the next pass resumes it.
+On Windows and Linux, each credited truncation renews that idle deadline for
+the retained proof: deleting a member can take longer than `cursor_lifetime_ms`
+in total without rereading its prefix. Each deletion step then costs two
+FULL-sync catalog commits and a file sync, whatever its length.
+`chunk_bytes` does not widen the crash window, because
 every step first journals its exact block-aligned target length. To drain large
 stages sooner, raise `chunk_bytes` up to `max_delete_bytes`, raise
 `max_duration_ms` (for example to 1000) together with `max_pages` (for example
@@ -1815,8 +1818,11 @@ ticks find nothing to do, ticks back off exponentially to at most every
 signature (a lifecycle trigger, a view input epoch from a watcher event or
 refresh, an attached or detached view, or a job finishing) runs the next full
 tick immediately. Other changes, such as a lease release on an otherwise idle
-namespace, may be noticed up to one idle tick later. This trades a bounded
-scheduling lag for less catalog I/O competing with running reconciliation.
+namespace, may be noticed up to one idle tick later. A collection continuation
+waiting out its retry interval counts as idle, so ticks back off while it
+waits; the continuation still starts on the first 100 ms tick after it falls
+due. This trades a bounded scheduling lag for less catalog I/O competing with
+running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, served by
 `work.workers` workers, in three classes. Foreground covers attachment,

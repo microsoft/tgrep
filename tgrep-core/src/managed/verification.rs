@@ -39,10 +39,17 @@ pub(super) struct Pass<'a> {
     pub(super) progress: &'a mut CollectionProgress,
     pub(super) permit: &'a Arc<WorkPermit>,
     pub(super) deadline: Instant,
+    pub(super) cursor_lifetime: Duration,
     pub(super) context: &'a mut Option<Verification>,
 }
 
 impl Pass<'_> {
+    pub(super) fn verification_expiry(&self) -> Result<Instant> {
+        Instant::now()
+            .checked_add(self.cursor_lifetime)
+            .ok_or_else(|| Error::invalid("verification expiry overflow"))
+    }
+
     pub(super) fn recheck(&self, namespace: &Namespace) -> Result<()> {
         self.permit.check_now()?;
         let policy = namespace.policy()?.version;
@@ -67,7 +74,7 @@ pub(super) struct Verification {
     pub(super) current_length: u64,
     policy_version: u64,
     allocation_version: u64,
-    expires: Instant,
+    pub(super) expires: Instant,
     next_block: u64,
     partial: usize,
     partial_hash: blake3::Hasher,
@@ -268,7 +275,6 @@ pub(super) fn authenticate_complete_member(
 
 impl Verification {
     pub(super) fn new(
-        namespace: &Namespace,
         directory: &Directory,
         object: &Id,
         member: &FileRecord,
@@ -320,7 +326,7 @@ impl Verification {
             current_length,
             policy_version: pass.request.policy_version,
             allocation_version: pass.request.allocation_version,
-            expires: Self::expiration(namespace)?,
+            expires: pass.verification_expiry()?,
             next_block: 0,
             partial: 0,
             partial_hash: blake3::Hasher::new(),
@@ -332,14 +338,6 @@ impl Verification {
         };
         result.check(directory)?;
         Ok(result)
-    }
-
-    fn expiration(namespace: &Namespace) -> Result<Instant> {
-        Instant::now()
-            .checked_add(Duration::from_millis(
-                namespace.policy()?.policy.work.cursor_lifetime_ms,
-            ))
-            .ok_or_else(|| Error::invalid("verification expiry overflow"))
     }
 
     pub(super) fn matches(
@@ -366,20 +364,19 @@ impl Verification {
 
     pub(super) fn rebind(
         &mut self,
-        namespace: &Namespace,
         directory: &Directory,
         object: &Id,
         member: &FileRecord,
-        request: &CollectionRequest,
+        pass: &Pass<'_>,
     ) -> Result<bool> {
         if !self.same_member(object, member) || self.expires <= Instant::now() {
             return Ok(false);
         }
         self.check(directory)?;
         self.reset_proof();
-        self.policy_version = request.policy_version;
-        self.allocation_version = request.allocation_version;
-        self.expires = Self::expiration(namespace)?;
+        self.policy_version = pass.request.policy_version;
+        self.allocation_version = pass.request.allocation_version;
+        self.expires = pass.verification_expiry()?;
         Ok(true)
     }
 
@@ -494,7 +491,7 @@ impl Verification {
         )?;
         self.check(directory)?;
         pass.recheck(namespace)?;
-        self.expires = Self::expiration(namespace)?;
+        self.expires = pass.verification_expiry()?;
         if self.next_block == self.seal.blocks {
             let extra: bool = namespace.read(|connection| Ok(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM member_seals WHERE object_id=?1 AND name=?2 AND block_index>=?3)",
@@ -587,18 +584,6 @@ impl Namespace {
             cache.take();
         }
         Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(super) fn expire_verification_for_test(&self) -> Result<()> {
-        let mut active = self.active_verification()?;
-        active
-            .context
-            .as_mut()
-            .ok_or_else(|| Error::corrupt("missing verification fixture"))?
-            .expires = Instant::now();
-        active.keep = true;
-        Ok(())
     }
 
     pub(super) fn verification_diagnostics(&self) -> Result<serde_json::Value> {

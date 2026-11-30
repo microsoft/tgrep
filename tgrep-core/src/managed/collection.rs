@@ -372,11 +372,18 @@ mod tests {
         }
     }
 
+    fn elapse_verification_idle_time(namespace: &Namespace, elapsed: Duration) {
+        let mut active = namespace.active_verification().unwrap();
+        let expires = &mut active.context.as_mut().unwrap().expires;
+        *expires -= elapsed.min(expires.saturating_duration_since(Instant::now()));
+        active.keep = true;
+    }
+
     #[test]
     fn expiration_releases_cached_native_resources_and_restarts_at_the_first_byte() {
         let (_temp, namespace, _object, path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         cached_prefix(&namespace, "initial");
-        namespace.expire_verification_for_test().unwrap();
+        elapse_verification_idle_time(&namespace, Duration::MAX);
         namespace.expire_cursors().unwrap();
         assert_eq!(
             namespace.verification_diagnostics().unwrap()["state"],
@@ -392,6 +399,47 @@ mod tests {
         );
         drop(File::options().write(true).open(&path).unwrap());
         cached_prefix(&namespace, "after-expiry");
+    }
+
+    // macOS intentionally drops the native proof on each truncation.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn active_truncation_outlives_the_original_verification_deadline() {
+        const BLOCK: usize = crate::managed::authentication::BLOCK_BYTES;
+        let payload = [b'a'; 4 * BLOCK];
+        let (_temp, namespace, _object, path) = authenticated_fixture(&payload);
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.work.cursor_lifetime_ms = 24 * 60 * 60 * 1000;
+        policy.policy.collection.max_duration_ms = policy.policy.work.operation_timeout_ms;
+        let lifetime = Duration::from_millis(policy.policy.work.cursor_lifetime_ms);
+        let policy = namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+        let (mut request, _) = cached_prefix(&namespace, "prefix");
+        request.bounds.max_duration_ms = policy.policy.collection.max_duration_ms;
+        let mut reclaimed = 0;
+        for sequence in 0..(2 * payload.len() / BLOCK) {
+            let progress = request_pass(&namespace, &request, &format!("truncate-{sequence}"));
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            if reclaimed > 0 {
+                assert_eq!(
+                    progress.verification_bytes, 0,
+                    "an actively shrinking member was reverified: {progress:?}"
+                );
+            }
+            reclaimed += progress.logical_bytes_reclaimed;
+            if reclaimed == payload.len() as u64 {
+                break;
+            }
+            request.cursor = Some(progress.next.expect("payload still pending"));
+            if progress.logical_bytes_reclaimed > 0 {
+                // Two gaps exceed the original lifetime, but neither gap is idle long enough.
+                elapse_verification_idle_time(&namespace, lifetime / 3 * 2);
+                namespace.expire_cursors().unwrap();
+            }
+        }
+        assert_eq!(reclaimed, payload.len() as u64);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2471,6 +2519,7 @@ impl Namespace {
                     progress: &mut progress,
                     permit: &permit,
                     deadline,
+                    cursor_lifetime: Duration::from_millis(policy.policy.work.cursor_lifetime_ms),
                     context: &mut verification.context,
                 },
             );
@@ -2846,14 +2895,14 @@ impl Namespace {
             && !context.matches(&object.id, &member, pass.request)
         {
             pass.progress.verification_restarts += 1;
-            if !context.rebind(self, directory, &object.id, &member, pass.request)? {
+            if !context.rebind(directory, &object.id, &member, pass)? {
                 verification.take();
             }
         }
         if exists {
             if verification.is_none() {
                 verification = Some(super::verification::Verification::new(
-                    self, directory, &object.id, &member, pass,
+                    directory, &object.id, &member, pass,
                 )?);
             }
             let ready = verification
@@ -3089,6 +3138,10 @@ impl Namespace {
             Ok(())
         })?;
         self.fault(super::faults::Point::MemberAfterCredit, Some(operation))?;
+        if let Some(context) = &mut verification {
+            // Credited truncation is activity on the retained proof, even with no new proof pages.
+            context.expires = pass.verification_expiry()?;
+        }
         *pass.context = verification;
         Ok(true)
     }

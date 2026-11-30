@@ -897,6 +897,10 @@ impl RetrySchedule {
             .is_none_or(|last| now.saturating_duration_since(last) >= self.delay(base))
     }
 
+    fn next_due(&self, base: Duration) -> Option<Instant> {
+        self.last?.checked_add(self.delay(base))
+    }
+
     /// `progress` resets the backoff. An unproductive continuation keeps the
     /// current backoff so a traversal that reclaims nothing is paced instead
     /// of spinning; the backoff grows when such a traversal completes.
@@ -919,11 +923,14 @@ const SCHEDULER_IDLE_TICK: Duration = Duration::from_millis(1600);
 /// change runs a full tick at once. Otherwise consecutive quiet full ticks
 /// back off to `SCHEDULER_IDLE_TICK`, so an idle namespace does not spend
 /// catalog and anchor-verification I/O that competes with running work.
+/// Work waiting out a retry interval, such as a collection continuation,
+/// counts as quiet; its wake runs a full tick once it falls due.
 #[derive(Default)]
 struct IdlePacer {
     signature: Option<(u64, u64, usize, usize)>,
     last: Option<Instant>,
     quiet: u32,
+    wake: Option<Instant>,
 }
 
 impl IdlePacer {
@@ -938,12 +945,22 @@ impl IdlePacer {
             || self
                 .last
                 .is_none_or(|last| now.saturating_duration_since(last) >= self.delay())
+            || self.wake.is_some_and(|wake| now >= wake)
     }
 
-    fn completed(&mut self, now: Instant, signature: (u64, u64, usize, usize), quiet: bool) {
+    /// A wake that is not after this tick is dropped: work that was due but
+    /// did not start must not hold the scheduler at the base tick.
+    fn completed(
+        &mut self,
+        now: Instant,
+        signature: (u64, u64, usize, usize),
+        quiet: bool,
+        wake: Option<Instant>,
+    ) {
         self.signature = Some(signature);
         self.last = Some(now);
         self.quiet = if quiet { (self.quiet + 1).min(4) } else { 0 };
+        self.wake = wake.filter(|wake| *wake > now);
     }
 }
 
@@ -2976,6 +2993,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     continue;
                 }
                 let mut quiet = signature.is_ok();
+                let mut wake = None;
                 let tick = (|| -> Result<()> {
                     {
                         let admission = scheduler.admission.lock().map_err(|_| Error::corrupt("admission gate poisoned"))?;
@@ -3149,7 +3167,8 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                         Ok(())
                     })();
                     failures.check("collection", started_collection);
-                    if collection.is_some() || collection_cursor.is_some() || !failures.names().is_empty() { quiet = false; }
+                    if collection.is_some() || !failures.names().is_empty() { quiet = false; }
+                    if collection_cursor.is_some() { wake = collection_schedule.next_due(retry); }
                     let phase_failures = failures.names();
                     *scheduler.scheduler_snapshot.lock().map_err(|_| Error::corrupt("scheduler observations poisoned"))? = json!({
                         "initializing":false,"tick_ms":SCHEDULER_TICK.as_millis(),"idle_tick_ms":SCHEDULER_IDLE_TICK.as_millis(),"maximum_backoff_multiplier":64,
@@ -3170,7 +3189,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     failures.into_result()
                 })();
                 if let Ok(signature) = signature {
-                    pacer.completed(tick_started, signature, quiet && tick.is_ok());
+                    pacer.completed(tick_started, signature, quiet && tick.is_ok(), wake);
                 }
                 let mut diagnostics = scheduler.scheduler_diagnostics.lock().expect("scheduler diagnostics");
                 if diagnostics.observe(started.elapsed(), tick.err().map(|error| format!("{error:#}"))) {
@@ -3927,6 +3946,45 @@ mod scheduling_tests {
             base * 2,
             "a repeated unproductive traversal is paced at its backoff"
         );
+    }
+
+    #[test]
+    fn waiting_continuations_let_ticks_back_off_and_start_on_time() {
+        let retry = Duration::from_secs(5);
+        let signature = (1, 2, 3, 4);
+        let started = Instant::now();
+        let mut schedule = RetrySchedule::default();
+        schedule.completed(started, false, true);
+        let due = schedule.next_due(retry).unwrap();
+        assert_eq!(due, started + retry);
+
+        let mut pacer = IdlePacer::default();
+        let mut now = started;
+        let mut full_ticks = Vec::new();
+        while !schedule.due(now, retry) {
+            if pacer.due(now, signature) {
+                full_ticks.push((now - started).as_millis());
+                pacer.completed(now, signature, true, schedule.next_due(retry));
+            }
+            now += SCHEDULER_TICK;
+        }
+        assert_eq!(
+            full_ticks,
+            [0, 200, 600, 1400, 3000, 4600],
+            "full ticks back off while the continuation waits"
+        );
+        assert_eq!(now, due);
+        assert!(
+            pacer.due(now, signature),
+            "the continuation starts on the first base tick after it falls due"
+        );
+
+        pacer.completed(now, signature, true, schedule.next_due(retry));
+        assert!(
+            !pacer.due(now + SCHEDULER_TICK, signature),
+            "a wake that did not start its work must not keep ticks hot"
+        );
+        assert!(pacer.due(now + SCHEDULER_IDLE_TICK, signature));
     }
 
     fn recovery(

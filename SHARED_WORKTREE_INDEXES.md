@@ -1815,8 +1815,11 @@ ticks find nothing to do, ticks back off exponentially to at most every
 signature (a lifecycle trigger, a view input epoch from a watcher event or
 refresh, an attached or detached view, or a job finishing) runs the next full
 tick immediately. Other changes, such as a lease release on an otherwise idle
-namespace, may be noticed up to one idle tick later. This trades a bounded
-scheduling lag for less catalog I/O competing with running reconciliation.
+namespace, may be noticed up to one idle tick later. A collection continuation
+waiting out its retry interval counts as idle, so ticks back off while it
+waits; the continuation still starts on the first 100 ms tick after it falls
+due. This trades a bounded scheduling lag for less catalog I/O competing with
+running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, served by
 `work.workers` workers, in three classes. Foreground covers attachment,

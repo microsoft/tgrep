@@ -1953,6 +1953,11 @@ its actual and recovered credits and continue from the returned cursor with a
 fresh operation token and current policy/allocation versions. Require the final
 `Removed` state and complete accounting before claiming the object was reclaimed.
 
+Bounded metadata cleanup can reclaim producer proof rows for a confirmed removed
+member while its object is still `PendingDeletion`. The member's deletion record
+remains until the whole object is removed, and proofs for surviving members are
+retained. Freed catalog pages can be reused; this does not vacuum the database.
+
 ```bash
 tgrep shared discover /trusted/cache
 tgrep shared maintenance /trusted/cache/tgrep-managed-v2/<repository-id> hello

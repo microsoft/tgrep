@@ -1924,6 +1924,64 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_reclaims_deleted_member_proofs_before_the_object_is_removed() {
+        let payload = vec![b'a'; 32 * 1024];
+        let (_temp, namespace, object, path) = authenticated_fixture(&payload);
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.collection.max_delete_bytes = payload.len() as u64;
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+        let proof_count = |name: &str| -> u64 {
+            namespace
+                .read(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM member_seals WHERE object_id=?1 AND name=?2",
+                        params![object.id.as_str(), name],
+                        |row| super::super::catalog::unsigned(row, 0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let payload_proofs = proof_count("payload.bin");
+        let header_proofs = proof_count("object.json");
+        assert!(payload_proofs > 0 && header_proofs > 0);
+
+        let first = pass(&namespace, "partial-unlink");
+        assert_eq!(first.errors, 0, "{first:?}");
+        assert_eq!(first.logical_bytes_reclaimed, payload.len() as u64);
+        assert_eq!(first.removed, 0);
+        assert!(!path.exists());
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::PendingDeletion
+        );
+        let cleanup = namespace
+            .recover_pass(Some(super::super::RecoveryCursor {
+                phase: 5,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(cleanup.issues.is_empty(), "{cleanup:?}");
+        assert_eq!(u64::from(cleanup.cleanup.proof_rows), payload_proofs);
+        assert_eq!(cleanup.cleanup.member_rows, 0);
+        assert_eq!(proof_count("payload.bin"), 0);
+        assert_eq!(proof_count("object.json"), header_proofs);
+
+        let second = pass(&namespace, "finish-unlink");
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.removed, 1);
+        assert_eq!(
+            first.logical_bytes_reclaimed + second.logical_bytes_reclaimed,
+            object.logical_bytes
+        );
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::Removed
+        );
+    }
+
+    #[test]
     fn collection_progress_is_not_published_from_a_rolled_back_transaction() {
         for point in [Point::CatalogBeforeCommit, Point::CatalogAfterCommit] {
             let temp = tempfile::tempdir().unwrap();

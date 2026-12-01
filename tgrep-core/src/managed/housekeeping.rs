@@ -1272,7 +1272,9 @@ impl Namespace {
                 let reclaimable: bool = self.read(|connection| {
                     Ok(connection
                         .query_row(
-                            "SELECT o.state='removed' OR (o.state='quarantined'
+                            "SELECT o.state='removed'
+                               OR (o.state='pending-deletion' AND json_extract(m.record,'$.removed')=1)
+                               OR (o.state='quarantined'
                                AND json_extract(m.record,'$.seal') IS NULL)
                              FROM members m JOIN objects o ON o.id=m.object_id
                              WHERE m.rowid=CAST(?1 AS INTEGER)",
@@ -1285,16 +1287,20 @@ impl Namespace {
                 if !reclaimable {
                     return Ok(());
                 }
-                counts.proof_rows += self.transaction(|transaction| Ok(transaction.execute(
-                    "DELETE FROM member_seals WHERE rowid IN (
+                counts.proof_rows += self.transaction(|transaction| {
+                    Ok(transaction.execute(
+                        "DELETE FROM member_seals WHERE rowid IN (
                       SELECT s.rowid FROM member_seals s
                       JOIN members m ON m.object_id=s.object_id AND m.name=s.name
                       JOIN objects o ON o.id=m.object_id
                       WHERE m.rowid=CAST(?1 AS INTEGER) AND
-                        (o.state='removed' OR (o.state='quarantined' AND json_extract(m.record,'$.seal') IS NULL))
+                        (o.state='removed'
+                         OR (o.state='pending-deletion' AND json_extract(m.record,'$.removed')=1)
+                         OR (o.state='quarantined' AND json_extract(m.record,'$.seal') IS NULL))
                       ORDER BY s.block_index LIMIT ?2)",
-                    params![id, super::authentication::PROOF_RECLAIM_BATCH as u32],
-                )? as u32))?;
+                        params![id, super::authentication::PROOF_RECLAIM_BATCH as u32],
+                    )? as u32)
+                })?;
                 counts.member_rows += self.transaction(|transaction| Ok(transaction.execute(
                     "DELETE FROM members WHERE rowid=CAST(?1 AS INTEGER)
                      AND EXISTS(SELECT 1 FROM objects WHERE id=members.object_id AND state='removed')

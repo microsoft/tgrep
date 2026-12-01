@@ -636,7 +636,15 @@ impl Namespace {
             elapsed_nanos: 0,
         };
         if cursor.phase > 3 {
-            self.recover_interrupted_operations(&policy, operation, deadline, &mut progress)?;
+            let receipt_deadline = started
+                .checked_add(Duration::from_millis(policy.collection.max_duration_ms / 2))
+                .ok_or_else(|| Error::invalid("receipt recovery deadline overflow"))?;
+            self.recover_interrupted_operations(
+                &policy,
+                operation,
+                receipt_deadline,
+                &mut progress,
+            )?;
         }
         while progress.examined < policy.collection.max_examined.min(policy.work.page_objects)
             && progress
@@ -1016,10 +1024,9 @@ impl Namespace {
 
     /// A sweep resumed past the operation phase would leave an interrupted
     /// receipt pending until the cursor wraps, which can take many passes over
-    /// a large catalog. Pending receipts are few (bounded by the work queue),
-    /// so each such pass resolves them first, applying the same reservation
-    /// and receipt rules as phases 1 and 3. A reservation whose producer
-    /// output still needs recovery is left to the full sweep.
+    /// a large catalog. Examine a bounded prefix of pending receipts first,
+    /// reserving at least half the pass for the full sweep. Deferred receipts
+    /// must not consume every pass and prevent that sweep from advancing.
     fn recover_interrupted_operations(
         &self,
         policy: &super::policy::Policy,
@@ -1027,23 +1034,9 @@ impl Namespace {
         deadline: Instant,
         progress: &mut RecoveryProgress,
     ) -> Result<()> {
-        let pending: Vec<(String, String)> = self.read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id,record FROM operations WHERE state IN ('accepted','preparing','cancelling') ORDER BY id",
-            )?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-            Ok(rows)
-        })?;
-        let limit = policy.collection.max_examined.min(policy.work.page_objects);
-        for (id, encoded) in pending {
-            if progress.examined >= limit || Instant::now() >= deadline {
-                break;
-            }
-            if current.is_some_and(|current| current.as_str() == id) {
-                continue;
-            }
+        let limit = policy.collection.max_examined.min(policy.work.page_objects) / 2;
+        let mut after = String::new();
+        while progress.examined < limit && Instant::now() < deadline {
             if let Some(current) = current {
                 let record = self.operation(current)?;
                 if record.cancelled {
@@ -1052,11 +1045,22 @@ impl Namespace {
                 }
                 self.check_operation_lifetime(&record)?;
             }
+            let next: Option<(String, String)> = self.read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT id,record FROM operations WHERE state IN ('accepted','preparing','cancelling') AND id>?1 AND id!=?2 ORDER BY id LIMIT 1",
+                    params![after, current.map(Id::as_str).unwrap_or("")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?)
+            })?;
+            let Some((id, encoded)) = next else {
+                break;
+            };
+            after = id.clone();
+            progress.examined += 1;
             let record: OperationRecord = serde_json::from_str(&encoded)?;
             if !self.operation_resolvable(&record, policy)? {
                 continue;
             }
-            progress.examined += 1;
             let result = self
                 .release_interrupted_reservations(&id, progress)
                 .and_then(|released| {
@@ -1292,6 +1296,71 @@ mod independent_tests {
             "interrupted-operation"
         );
         assert_eq!(namespace.work_usage().unwrap().reservations, 0);
+    }
+
+    #[test]
+    fn deferred_receipts_do_not_starve_a_resumed_cleanup_cursor() {
+        for limit in [1, 2, 4] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut policy = super::super::policy::fixture_policy();
+            policy.collection.max_examined = limit;
+            policy.work.page_objects = limit;
+            policy.work.workers = limit;
+            let namespace =
+                Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+            namespace.activate().unwrap();
+            let mut producers = Vec::new();
+            for index in 0..limit {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("live-collection-{index}")).unwrap(),
+                        "collection",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                producers.push(
+                    namespace
+                        .reserve(
+                            &operation.id,
+                            None,
+                            super::super::WorkRequest {
+                                allocation_version: namespace.allocation().unwrap().version,
+                                staging_bytes: 0,
+                                private_bytes: 1,
+                                slots: 1,
+                            },
+                        )
+                        .unwrap(),
+                );
+                namespace.cancel_operation(&operation.id).unwrap();
+            }
+            let mut cursor = Some(RecoveryCursor {
+                phase: 4,
+                after: "169899".into(),
+                ..RecoveryCursor::default()
+            });
+            for _ in 0..32 {
+                let progress = namespace.recover_pass(cursor.take()).unwrap();
+                assert!(progress.issues.is_empty(), "{progress:?}");
+                assert!(progress.examined <= limit, "{progress:?}");
+                assert_eq!(progress.operations_recovered, 0);
+                assert_eq!(progress.reservations_released, 0);
+                cursor = progress.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(
+                cursor.is_none(),
+                "deferred receipts starved cleanup at limit {limit}: {cursor:?}"
+            );
+            assert_eq!(
+                namespace.work_usage().unwrap().reservations,
+                u64::from(limit),
+                "live producer reservations must remain protected"
+            );
+            drop(producers);
+        }
     }
 
     #[test]

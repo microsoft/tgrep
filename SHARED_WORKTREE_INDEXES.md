@@ -1969,10 +1969,13 @@ live asynchronous `.start` is unavailable offline. Recovery requests are
 `{"cursor":null-or-returned-recovery-cursor}` and use policy bounds.
 Concurrent replay preserves the first completed, failed or cancelled recovery
 receipt. Newly eligible work requires a new token, not reuse of that receipt.
-Every recovery pass, including one resumed past the operation phase, first
-resolves unfinished (`accepted`, `preparing` or `cancelling`) receipts whose
-instance has ended, or that were cancelled or exhausted their lifetime. It
-releases their reservations, then ends each receipt: a not-committed one is
+Recovery passes resumed past the operation phase first examine a bounded
+prefix of unfinished (`accepted`, `preparing` or `cancelling`) receipts,
+resolving those whose instance has ended, or that were cancelled or exhausted
+their lifetime. This fast path uses at most half the examination and time
+budgets so deferred receipts cannot starve the ordinary sweep; a one-row
+budget uses only that sweep. It releases their reservations, then ends each
+receipt: a not-committed one is
 `cancelled` with recovery-required `interrupted-operation` (or
 `operation-deadline` once expired), and a committed collection keeps its
 saved progress as a completed result. A receipt whose reservation belongs to a

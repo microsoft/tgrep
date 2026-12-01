@@ -1988,6 +1988,8 @@ producer of this instance that has not ended, or whose operation still names a
 live object, is left to the full sweep. `operations_recovered` and
 `reservations_released` count this work. Replaying such a token then returns
 its terminal receipt; look it up, acknowledge it and use a new token.
+Malformed receipts and per-receipt eligibility errors are reported in `issues`
+without preventing unrelated recovery and catalog cleanup.
 
 A maintenance `session` accepts NDJSON
 `{"id":1,"method":"objects.page","params":{"cursor":null}}`

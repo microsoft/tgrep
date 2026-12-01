@@ -153,6 +153,7 @@ mod tests {
             total.logical_bytes_reclaimed += progress.logical_bytes_reclaimed;
             total.recovered_logical_bytes += progress.recovered_logical_bytes;
             total.details.extend(progress.details);
+            total.verification_context_retained = progress.verification_context_retained;
             request.cursor = progress.next;
             if total.errors != 0 || request.cursor.is_none() {
                 return total;
@@ -1198,6 +1199,12 @@ mod tests {
         ] {
             let original = vec![b'a'; 96 * 1024];
             let (_temp, namespace, _object, path) = authenticated_fixture(&original);
+            let mut policy = namespace.policy().unwrap();
+            // Keep a surviving prefix for the post-I/O mutation instead of unlinking.
+            policy.policy.collection.max_delete_bytes = 64 * 1024;
+            namespace
+                .update_policy(policy.version, policy.policy)
+                .unwrap();
             let fault = namespace
                 .install_test_fault(Specification {
                     point,
@@ -1207,7 +1214,7 @@ mod tests {
                 })
                 .unwrap();
             let result = std::thread::scope(|scope| {
-                let worker = scope.spawn(|| pass(&namespace, "macos-prefix-barrier"));
+                let worker = scope.spawn(|| sweep(&namespace, "macos-prefix-barrier"));
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut reached = false;
                 while Instant::now() < deadline {
@@ -1242,7 +1249,7 @@ mod tests {
                 0
             );
             assert!(!result.verification_context_retained);
-            let recovered = pass(&namespace, "macos-prefix-recovery");
+            let recovered = sweep(&namespace, "macos-prefix-recovery");
             assert_eq!(recovered.errors, 1, "{point:?}: {recovered:?}");
             assert_eq!(
                 recovered.logical_bytes_reclaimed + recovered.recovered_logical_bytes,

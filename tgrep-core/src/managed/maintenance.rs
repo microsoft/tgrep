@@ -1057,15 +1057,14 @@ impl Namespace {
             };
             after = id.clone();
             progress.examined += 1;
-            let record: OperationRecord = serde_json::from_str(&encoded)?;
-            if !self.operation_resolvable(&record, policy)? {
-                continue;
-            }
-            let result = self
-                .release_interrupted_reservations(&id, progress)
-                .and_then(|released| {
-                    Ok(released && self.resolve_stale_operation(&id, &encoded, policy)?)
-                });
+            let result = (|| -> Result<bool> {
+                let record: OperationRecord = serde_json::from_str(&encoded)?;
+                if !self.operation_resolvable(&record, policy)? {
+                    return Ok(false);
+                }
+                Ok(self.release_interrupted_reservations(&id, progress)?
+                    && self.resolve_stale_operation(&id, &encoded, policy)?)
+            })();
             match result {
                 Ok(recovered) => progress.operations_recovered += u32::from(recovered),
                 Err(error) => {
@@ -1296,6 +1295,71 @@ mod independent_tests {
             "interrupted-operation"
         );
         assert_eq!(namespace.work_usage().unwrap().reservations, 0);
+    }
+
+    #[test]
+    fn resumed_recovery_reports_malformed_receipts_without_blocking_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            super::super::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let mut pending = ["pending-a", "pending-b"].map(|name| {
+            namespace
+                .accept_system_operation(
+                    Token::parse(name).unwrap(),
+                    "collection",
+                    serde_json::json!({}),
+                )
+                .unwrap()
+        });
+        pending.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        let [damaged, mut interrupted] = pending;
+        interrupted.instance = Id::new().unwrap();
+        interrupted.state = OperationState::Preparing;
+        namespace
+            .transaction(|transaction| {
+                transaction.execute(
+                    "UPDATE operations SET record=json_remove(record,'$.accepted_at') WHERE id=?1",
+                    [damaged.id.as_str()],
+                )?;
+                Namespace::save_operation(transaction, &interrupted)
+            })
+            .unwrap();
+
+        for expected_recovered in [1, 0] {
+            let progress = namespace
+                .recover_pass(Some(RecoveryCursor {
+                    phase: 4,
+                    after: "169899".into(),
+                    ..RecoveryCursor::default()
+                }))
+                .expect("one malformed receipt must not abort unrelated recovery");
+            assert_eq!(progress.operations_recovered, expected_recovered);
+            assert!(
+                progress.issues.iter().any(|issue| {
+                    issue.kind == "operations"
+                        && issue.identity == damaged.id.as_str()
+                        && issue.error["category"] == "corrupt-metadata"
+                }),
+                "{progress:?}"
+            );
+            assert!(
+                progress.next.is_none(),
+                "cleanup did not finish: {progress:?}"
+            );
+        }
+        assert_eq!(
+            namespace.operation(&interrupted.id).unwrap().state,
+            OperationState::Cancelled
+        );
+        assert_eq!(
+            namespace.operation(&damaged.id).unwrap_err().category,
+            ErrorCategory::CorruptMetadata
+        );
     }
 
     #[test]

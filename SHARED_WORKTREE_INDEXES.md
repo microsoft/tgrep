@@ -1787,7 +1787,12 @@ or changes something resets the backoff, and the rest of that traversal
 continues at the base interval. A traversal that changes nothing keeps its
 current backoff on every continuation and doubles it on completion, so an idle
 namespace is paced rather than rescanned back to back. Lifecycle triggers
-still run the next pass at the base interval. Catalog transactions that change
+still run the next pass at the base interval. When a collection traversal
+completes after any of its passes retired, removed or recovered something, the
+daemon starts another traversal at the base interval instead of waiting for
+the periodic schedule: retiring a checkpoint can make its generations
+collectable only in a later traversal. Traversals repeat until one changes
+nothing. Catalog transactions that change
 no rows do not invalidate workers' cached operation control.
 
 Reclamation throughput follows these bounds, not free space. Before a member's
@@ -1877,6 +1882,8 @@ seal, but never synthesizes one from the abandoned bytes.
 Deletion journals exact owned identities and each bounded physical step before
 performing it, then records the result. Authentication-block-aligned tail
 truncations and final unlink cannot exceed the remaining deletion-byte budget.
+A verified member that fits the remaining budget is unlinked in one journaled
+step; only larger members are first truncated in `chunk_bytes` steps.
 After interruption, the exact journaled target length alone is not success:
 recovery verifies every surviving prefix block against the original producer
 proof before crediting the removed tail. A rewritten prefix at that same length
@@ -1962,6 +1969,17 @@ live asynchronous `.start` is unavailable offline. Recovery requests are
 `{"cursor":null-or-returned-recovery-cursor}` and use policy bounds.
 Concurrent replay preserves the first completed, failed or cancelled recovery
 receipt. Newly eligible work requires a new token, not reuse of that receipt.
+Every recovery pass, including one resumed past the operation phase, first
+resolves unfinished (`accepted`, `preparing` or `cancelling`) receipts whose
+instance has ended, or that were cancelled or exhausted their lifetime. It
+releases their reservations, then ends each receipt: a not-committed one is
+`cancelled` with recovery-required `interrupted-operation` (or
+`operation-deadline` once expired), and a committed collection keeps its
+saved progress as a completed result. A receipt whose reservation belongs to a
+producer of this instance that has not ended, or whose operation still names a
+live object, is left to the full sweep. `operations_recovered` and
+`reservations_released` count this work. Replaying such a token then returns
+its terminal receipt; look it up, acknowledge it and use a new token.
 
 A maintenance `session` accepts NDJSON
 `{"id":1,"method":"objects.page","params":{"cursor":null}}`

@@ -76,6 +76,8 @@ Windows x64/ARM64 test matrix is fail-fast disabled and bounded to 40 minutes
 per test job. The `windows-11-arm` job verifies an ARM64 runner and the native
 `aarch64-pc-windows-msvc` Rust host before running the same locked workspace,
 managed lifecycle, pinned legacy compatibility and vendored tests as Windows x64.
+Both Windows architectures retain control-flow guard, static CRT and
+`/DYNAMICBASE`; the x64-only `/CETCOMPAT` linker flag is not passed on ARM64.
 Existing Rust and Python agent integration coverage is retained. Workspace
 builds/tests are locked; the separately excluded `vendor/ignore` manifest runs
 its upstream unit/integration tests **and doctests** on each OS at version

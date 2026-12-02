@@ -635,6 +635,17 @@ impl Namespace {
             next: None,
             elapsed_nanos: 0,
         };
+        if cursor.phase > 3 {
+            let receipt_deadline = started
+                .checked_add(Duration::from_millis(policy.collection.max_duration_ms / 2))
+                .ok_or_else(|| Error::invalid("receipt recovery deadline overflow"))?;
+            self.recover_interrupted_operations(
+                &policy,
+                operation,
+                receipt_deadline,
+                &mut progress,
+            )?;
+        }
         while progress.examined < policy.collection.max_examined.min(policy.work.page_objects)
             && progress
                 .cleanup
@@ -977,59 +988,7 @@ impl Namespace {
                     if operation.is_some_and(|operation| operation.as_str() == id) {
                         return Ok(true);
                     }
-                    let mut operation: OperationRecord = serde_json::from_str(&encoded)?;
-                    if matches!(
-                        operation.state,
-                        OperationState::Completed
-                            | OperationState::Failed
-                            | OperationState::Cancelled
-                    ) {
-                        return Ok(true);
-                    }
-                    let old = operation.instance != *self.instance();
-                    let now = self.clock.now()?;
-                    let expired = now.boot == operation.accepted_at.boot
-                        && now
-                            .millis
-                            .checked_sub(operation.accepted_at.millis)
-                            .is_some_and(|elapsed| elapsed >= policy.work.operation_timeout_ms);
-                    let reserved: bool = self.read(|connection| {
-                        Ok(connection.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM reservations WHERE operation_id=?1)",
-                            [&id],
-                            |row| row.get(0),
-                        )?)
-                    })?;
-                    if !reserved && (old || operation.cancelled || expired) {
-                        operation.state = if operation.committed_state == CommitState::Committed {
-                            OperationState::Completed
-                        } else {
-                            OperationState::Cancelled
-                        };
-                        operation.cancelled = operation.committed_state != CommitState::Committed;
-                        if operation.result.is_none() {
-                            if operation.kind == "collection"
-                                && operation.committed_state == CommitState::Committed
-                            {
-                                let progress: super::CollectionProgress =
-                                    serde_json::from_value(operation.progress.clone())?;
-                                operation.result = Some(serde_json::to_value(progress)?);
-                            } else {
-                                let error = if expired {
-                                    Error::new(ErrorCategory::Deadline, "operation-deadline", "unstarted work exhausted its accepted lifetime")
-                                } else { Error::new(ErrorCategory::RecoveryRequired, "interrupted-operation",
-                                    "the operation ended before a complete receipt; recover the authoritative view or resume with a new token") }
-                                    .committed(operation.committed_state).operation(operation.id.to_string());
-                                operation.error = Some(serde_json::to_value(error)?);
-                                if operation.committed_state != CommitState::NotCommitted {
-                                    operation.state = OperationState::Failed;
-                                }
-                            }
-                        }
-                        self.transaction(|transaction| {
-                            transaction.execute("DELETE FROM refs WHERE source_kind IN ('migration','builder','predecessor','attachment') AND source_id=?1", [&id])?;
-                            Self::save_operation(transaction, &operation)
-                        })?;
+                    if self.resolve_stale_operation(&id, &encoded, &policy)? {
                         progress.operations_recovered += 1;
                     }
                     Ok(true)
@@ -1062,12 +1021,411 @@ impl Namespace {
             .map_err(|_| Error::corrupt("recovery duration overflow"))?;
         Ok(progress)
     }
+
+    /// A sweep resumed past the operation phase would leave an interrupted
+    /// receipt pending until the cursor wraps, which can take many passes over
+    /// a large catalog. Examine a bounded prefix of pending receipts first,
+    /// reserving at least half the pass for the full sweep. Deferred receipts
+    /// must not consume every pass and prevent that sweep from advancing.
+    fn recover_interrupted_operations(
+        &self,
+        policy: &super::policy::Policy,
+        current: Option<&Id>,
+        deadline: Instant,
+        progress: &mut RecoveryProgress,
+    ) -> Result<()> {
+        let limit = policy.collection.max_examined.min(policy.work.page_objects) / 2;
+        let mut after = String::new();
+        while progress.examined < limit && Instant::now() < deadline {
+            if let Some(current) = current {
+                let record = self.operation(current)?;
+                if record.cancelled {
+                    progress.cancelled = true;
+                    break;
+                }
+                self.check_operation_lifetime(&record)?;
+            }
+            let next: Option<(String, String)> = self.read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT id,record FROM operations WHERE state IN ('accepted','preparing','cancelling') AND id>?1 AND id!=?2 ORDER BY id LIMIT 1",
+                    params![after, current.map(Id::as_str).unwrap_or("")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?)
+            })?;
+            let Some((id, encoded)) = next else {
+                break;
+            };
+            after = id.clone();
+            progress.examined += 1;
+            let result = (|| -> Result<bool> {
+                let record: OperationRecord = serde_json::from_str(&encoded)?;
+                if !self.operation_resolvable(&record, policy)? {
+                    return Ok(false);
+                }
+                Ok(self.release_interrupted_reservations(&id, progress)?
+                    && self.resolve_stale_operation(&id, &encoded, policy)?)
+            })();
+            match result {
+                Ok(recovered) => progress.operations_recovered += u32::from(recovered),
+                Err(error) => {
+                    progress.mutation_committed |= error.committed_state == CommitState::Committed;
+                    if error.committed_state != CommitState::NotCommitted {
+                        progress.measurements_complete = false;
+                    }
+                    progress.issues.push(MaintenanceIssue {
+                        kind: "operations".into(),
+                        identity: id,
+                        error: serde_json::to_value(error)?,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-terminal receipts that recovery may resolve once no reservation
+    /// remains: an ended instance's, a cancelled one, or one past its lifetime.
+    fn operation_resolvable(
+        &self,
+        operation: &OperationRecord,
+        policy: &super::policy::Policy,
+    ) -> Result<bool> {
+        if matches!(
+            operation.state,
+            OperationState::Completed | OperationState::Failed | OperationState::Cancelled
+        ) {
+            return Ok(false);
+        }
+        Ok(operation.instance != *self.instance()
+            || operation.cancelled
+            || self.operation_expired(operation, policy)?)
+    }
+
+    fn operation_expired(
+        &self,
+        operation: &OperationRecord,
+        policy: &super::policy::Policy,
+    ) -> Result<bool> {
+        let now = self.clock.now()?;
+        Ok(now.boot == operation.accepted_at.boot
+            && now
+                .millis
+                .checked_sub(operation.accepted_at.millis)
+                .is_some_and(|elapsed| elapsed >= policy.work.operation_timeout_ms))
+    }
+
+    /// Releases an interrupted operation's reservations that produced no
+    /// object needing recovery. Returns false when any must wait for phase 1.
+    fn release_interrupted_reservations(
+        &self,
+        operation: &str,
+        progress: &mut RecoveryProgress,
+    ) -> Result<bool> {
+        let reservations: Vec<String> = self.read(|connection| {
+            let mut statement = connection
+                .prepare("SELECT record FROM reservations WHERE operation_id=?1 ORDER BY id")?;
+            let rows = statement
+                .query_map([operation], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })?;
+        for encoded in reservations {
+            let reservation: ReservationRecord = serde_json::from_str(&encoded)?;
+            if reservation.instance == *self.instance() && !reservation.producer_ended {
+                return Ok(false);
+            }
+            let produced: bool = self.read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE json_extract(record,'$.operation')=?1 AND state!='removed')",
+                    [reservation.operation.as_str()],
+                    |row| row.get(0),
+                )?)
+            })?;
+            if produced {
+                return Ok(false);
+            }
+            let mut memory = self.memory.lock()?;
+            self.transaction(|transaction| {
+                transaction.execute(
+                    "DELETE FROM reservations WHERE id=?1",
+                    [reservation.id.as_str()],
+                )?;
+                Ok(())
+            })?;
+            memory.finish_reservation(&reservation.id);
+            progress.reservations_released += 1;
+        }
+        Ok(true)
+    }
+
+    /// Phase-3 receipt recovery for one operation row. Returns whether the
+    /// receipt was resolved.
+    fn resolve_stale_operation(
+        &self,
+        id: &str,
+        encoded: &str,
+        policy: &super::policy::Policy,
+    ) -> Result<bool> {
+        let mut operation: OperationRecord = serde_json::from_str(encoded)?;
+        if !self.operation_resolvable(&operation, policy)? {
+            return Ok(false);
+        }
+        let expired = self.operation_expired(&operation, policy)?;
+        let reserved: bool = self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reservations WHERE operation_id=?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })?;
+        if reserved {
+            return Ok(false);
+        }
+        operation.state = if operation.committed_state == CommitState::Committed {
+            OperationState::Completed
+        } else {
+            OperationState::Cancelled
+        };
+        operation.cancelled = operation.committed_state != CommitState::Committed;
+        if operation.result.is_none() {
+            if operation.kind == "collection" && operation.committed_state == CommitState::Committed
+            {
+                let progress: super::CollectionProgress =
+                    serde_json::from_value(operation.progress.clone())?;
+                operation.result = Some(serde_json::to_value(progress)?);
+            } else {
+                let error = if expired {
+                    Error::new(
+                        ErrorCategory::Deadline,
+                        "operation-deadline",
+                        "unstarted work exhausted its accepted lifetime",
+                    )
+                } else {
+                    Error::new(
+                        ErrorCategory::RecoveryRequired,
+                        "interrupted-operation",
+                        "the operation ended before a complete receipt; recover the authoritative view or resume with a new token",
+                    )
+                }
+                .committed(operation.committed_state)
+                .operation(operation.id.to_string());
+                operation.error = Some(serde_json::to_value(error)?);
+                if operation.committed_state != CommitState::NotCommitted {
+                    operation.state = OperationState::Failed;
+                }
+            }
+        }
+        self.transaction(|transaction| {
+            transaction.execute("DELETE FROM refs WHERE source_kind IN ('migration','builder','predecessor','attachment') AND source_id=?1", [id])?;
+            Self::save_operation(transaction, &operation)
+        })?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
 mod independent_tests {
     use super::super::{OperationToken, Token};
     use super::*;
+
+    #[test]
+    fn resumed_recovery_resolves_an_ended_instances_pending_receipt_and_its_reservation() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            super::super::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("interrupted-collection").unwrap(),
+                "collection",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let ended = Id::new().unwrap();
+        let mut record = namespace.operation(&operation.id).unwrap();
+        record.instance = ended.clone();
+        record.state = OperationState::Preparing;
+        let reservation = ReservationRecord {
+            id: Id::new().unwrap(),
+            instance: ended,
+            operation: operation.id.clone(),
+            owner: None,
+            request: super::super::WorkRequest {
+                allocation_version: namespace.allocation().unwrap().version,
+                staging_bytes: 0,
+                private_bytes: 0,
+                slots: 1,
+            },
+            producer_ended: false,
+            error: None,
+        };
+        namespace
+            .transaction(|transaction| {
+                transaction.execute(
+                    "INSERT INTO reservations(id,operation_id,owner,bytes,slots,record) VALUES (?1,?2,NULL,0,1,?3)",
+                    params![
+                        reservation.id.as_str(),
+                        operation.id.as_str(),
+                        serde_json::to_string(&reservation)?
+                    ],
+                )?;
+                Namespace::save_operation(transaction, &record)
+            })
+            .unwrap();
+
+        let progress = namespace
+            .recover_pass(Some(RecoveryCursor {
+                phase: 4,
+                ..RecoveryCursor::default()
+            }))
+            .unwrap();
+
+        assert!(progress.issues.is_empty(), "{:?}", progress.issues);
+        assert_eq!(progress.reservations_released, 1);
+        assert_eq!(progress.operations_recovered, 1);
+        let resolved = namespace.operation(&operation.id).unwrap();
+        assert_eq!(resolved.state, OperationState::Cancelled);
+        assert_eq!(resolved.committed_state, CommitState::NotCommitted);
+        assert_eq!(
+            resolved.error.as_ref().unwrap()["reason_code"],
+            "interrupted-operation"
+        );
+        assert_eq!(namespace.work_usage().unwrap().reservations, 0);
+    }
+
+    #[test]
+    fn resumed_recovery_reports_malformed_receipts_without_blocking_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            super::super::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let mut pending = ["pending-a", "pending-b"].map(|name| {
+            namespace
+                .accept_system_operation(
+                    Token::parse(name).unwrap(),
+                    "collection",
+                    serde_json::json!({}),
+                )
+                .unwrap()
+        });
+        pending.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        let [damaged, mut interrupted] = pending;
+        interrupted.instance = Id::new().unwrap();
+        interrupted.state = OperationState::Preparing;
+        namespace
+            .transaction(|transaction| {
+                transaction.execute(
+                    "UPDATE operations SET record=json_remove(record,'$.accepted_at') WHERE id=?1",
+                    [damaged.id.as_str()],
+                )?;
+                Namespace::save_operation(transaction, &interrupted)
+            })
+            .unwrap();
+
+        for expected_recovered in [1, 0] {
+            let progress = namespace
+                .recover_pass(Some(RecoveryCursor {
+                    phase: 4,
+                    after: "169899".into(),
+                    ..RecoveryCursor::default()
+                }))
+                .expect("one malformed receipt must not abort unrelated recovery");
+            assert_eq!(progress.operations_recovered, expected_recovered);
+            assert!(
+                progress.issues.iter().any(|issue| {
+                    issue.kind == "operations"
+                        && issue.identity == damaged.id.as_str()
+                        && issue.error["category"] == "corrupt-metadata"
+                }),
+                "{progress:?}"
+            );
+            assert!(
+                progress.next.is_none(),
+                "cleanup did not finish: {progress:?}"
+            );
+        }
+        assert_eq!(
+            namespace.operation(&interrupted.id).unwrap().state,
+            OperationState::Cancelled
+        );
+        assert_eq!(
+            namespace.operation(&damaged.id).unwrap_err().category,
+            ErrorCategory::CorruptMetadata
+        );
+    }
+
+    #[test]
+    fn deferred_receipts_do_not_starve_a_resumed_cleanup_cursor() {
+        for limit in [1, 2, 4] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut policy = super::super::policy::fixture_policy();
+            policy.collection.max_examined = limit;
+            policy.work.page_objects = limit;
+            policy.work.workers = limit;
+            let namespace =
+                Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+            namespace.activate().unwrap();
+            let mut producers = Vec::new();
+            for index in 0..limit {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("live-collection-{index}")).unwrap(),
+                        "collection",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                producers.push(
+                    namespace
+                        .reserve(
+                            &operation.id,
+                            None,
+                            super::super::WorkRequest {
+                                allocation_version: namespace.allocation().unwrap().version,
+                                staging_bytes: 0,
+                                private_bytes: 1,
+                                slots: 1,
+                            },
+                        )
+                        .unwrap(),
+                );
+                namespace.cancel_operation(&operation.id).unwrap();
+            }
+            let mut cursor = Some(RecoveryCursor {
+                phase: 4,
+                after: "169899".into(),
+                ..RecoveryCursor::default()
+            });
+            for _ in 0..32 {
+                let progress = namespace.recover_pass(cursor.take()).unwrap();
+                assert!(progress.issues.is_empty(), "{progress:?}");
+                assert!(progress.examined <= limit, "{progress:?}");
+                assert_eq!(progress.operations_recovered, 0);
+                assert_eq!(progress.reservations_released, 0);
+                cursor = progress.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(
+                cursor.is_none(),
+                "deferred receipts starved cleanup at limit {limit}: {cursor:?}"
+            );
+            assert_eq!(
+                namespace.work_usage().unwrap().reservations,
+                u64::from(limit),
+                "live producer reservations must remain protected"
+            );
+            drop(producers);
+        }
+    }
 
     #[test]
     fn independent_concurrent_recovery_preserves_terminal_receipt_and_defers_new_work() {

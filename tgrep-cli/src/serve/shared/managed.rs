@@ -915,6 +915,31 @@ impl RetrySchedule {
     }
 }
 
+/// Records a finished automatic collection pass and returns its continuation.
+/// A sweep that retired, removed or recovered anything requests another at
+/// the base retry interval, because retiring a checkpoint can make its
+/// generations collectable only in a later sweep. Sweeping stops once a whole
+/// sweep changes nothing, and the retry schedule then backs off.
+fn collection_pass_completed(
+    progress: CollectionProgress,
+    now: Instant,
+    schedule: &mut RetrySchedule,
+    sweep_changed: &mut bool,
+    requested: &mut bool,
+) -> Option<managed::CollectionCursor> {
+    *sweep_changed |= progress.retired != 0
+        || progress.removed != 0
+        || progress.recovered_objects != 0
+        || progress.logical_bytes_reclaimed != 0
+        || progress.recovered_logical_bytes != 0;
+    schedule.completed(now, *sweep_changed, progress.next.is_some());
+    if progress.next.is_none() {
+        *requested |= *sweep_changed;
+        *sweep_changed = false;
+    }
+    progress.next
+}
+
 const SCHEDULER_TICK: Duration = Duration::from_millis(100);
 const SCHEDULER_IDLE_TICK: Duration = Duration::from_millis(1600);
 
@@ -3096,11 +3121,10 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                             }
                             Ok(previous) => match previous.result.map(serde_json::from_value::<CollectionProgress>) {
                                 Some(Ok(progress)) => {
-                                    collection_changes |= progress.retired != 0 || progress.removed != 0 || progress.recovered_objects != 0
-                                        || progress.logical_bytes_reclaimed != 0 || progress.recovered_logical_bytes != 0;
-                                    collection_cursor = progress.next;
-                                    collection_schedule.completed(Instant::now(), collection_changes, collection_cursor.is_some());
-                                    if collection_cursor.is_none() { collection_changes = false; }
+                                    collection_cursor = collection_pass_completed(
+                                        progress, Instant::now(), &mut collection_schedule,
+                                        &mut collection_changes, &mut collection_requested,
+                                    );
                                 }
                                 Some(Err(error)) => {
                                     collection_cursor = None;
@@ -3168,7 +3192,9 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     })();
                     failures.check("collection", started_collection);
                     if collection.is_some() || !failures.names().is_empty() { quiet = false; }
-                    if collection_cursor.is_some() { wake = collection_schedule.next_due(retry); }
+                    if collection.is_none() && (collection_cursor.is_some() || (enabled && collection_requested)) {
+                        wake = collection_schedule.next_due(retry);
+                    }
                     let phase_failures = failures.names();
                     *scheduler.scheduler_snapshot.lock().map_err(|_| Error::corrupt("scheduler observations poisoned"))? = json!({
                         "initializing":false,"tick_ms":SCHEDULER_TICK.as_millis(),"idle_tick_ms":SCHEDULER_IDLE_TICK.as_millis(),"maximum_backoff_multiplier":64,
@@ -3946,6 +3972,49 @@ mod scheduling_tests {
             base * 2,
             "a repeated unproductive traversal is paced at its backoff"
         );
+    }
+
+    #[test]
+    fn productive_collection_sweeps_continue_until_one_changes_nothing() {
+        let base = Duration::from_millis(100);
+        let now = Instant::now();
+        let mut schedule = RetrySchedule::default();
+        let (mut changed, mut requested) = (false, false);
+        let continuation = CollectionProgress {
+            removed: 1,
+            next: Some(managed::CollectionCursor::default()),
+            ..CollectionProgress::default()
+        };
+        let next = collection_pass_completed(
+            continuation,
+            now,
+            &mut schedule,
+            &mut changed,
+            &mut requested,
+        );
+        assert!(next.is_some() && changed && !requested);
+        // A sweep's final pass can be unproductive; an earlier pass still counts.
+        let next = collection_pass_completed(
+            CollectionProgress::default(),
+            now,
+            &mut schedule,
+            &mut changed,
+            &mut requested,
+        );
+        assert!(next.is_none() && !changed && requested);
+        assert_eq!(schedule.delay(base), base);
+        assert!(schedule.due(now + base, base));
+
+        requested = false;
+        collection_pass_completed(
+            CollectionProgress::default(),
+            now + base,
+            &mut schedule,
+            &mut changed,
+            &mut requested,
+        );
+        assert!(!requested, "a sweep that changes nothing stops sweeping");
+        assert_eq!(schedule.delay(base), base * 2);
     }
 
     #[test]

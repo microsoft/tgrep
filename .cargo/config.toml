@@ -13,4 +13,8 @@ index = "sparse+https://pkgs.dev.azure.com/devdiv/_packaging/DeepPrompt/Cargo/in
 # BinSkim compliance flags (OneBranch BA2007)
 # Required for Windows builds in the ADO sign pipeline.
 [target.'cfg(target_os = "windows")']
-rustflags = ["-Ccontrol-flow-guard", "-Ctarget-feature=+crt-static", "-Clink-args=/DYNAMICBASE /CETCOMPAT"]
+rustflags = ["-Ccontrol-flow-guard", "-Ctarget-feature=+crt-static", "-Clink-arg=/DYNAMICBASE"]
+
+# CET shadow stacks are x64-only; the ARM64 linker rejects /CETCOMPAT.
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))']
+rustflags = ["-Clink-arg=/CETCOMPAT"]

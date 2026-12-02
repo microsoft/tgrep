@@ -69,11 +69,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify native Windows ARM64 toolchain
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') {
+            throw "Expected an ARM64 runner, got $env:RUNNER_ARCH"
+          }
+          $version = rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version
+          if ($version -notcontains 'host: aarch64-pc-windows-msvc') {
+            throw "Expected a native aarch64-pc-windows-msvc Rust toolchain"
+          }
       - name: Test Unix installer
         if: runner.os != 'Windows'
         run: bash scripts/test-install.sh

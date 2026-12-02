@@ -136,6 +136,32 @@ mod tests {
         namespace.collect_pass(&operation.id, request).unwrap()
     }
 
+    /// Continues policy-bounded passes until one reports an error or the sweep
+    /// ends, so members larger than one pass's byte budget finish verifying.
+    fn sweep(namespace: &Arc<Namespace>, token: &str) -> CollectionProgress {
+        let policy = namespace.policy().unwrap();
+        let mut request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+        };
+        let mut total = CollectionProgress::default();
+        for sequence in 0..16 {
+            let progress = request_pass(namespace, &request, &format!("{token}-{sequence}"));
+            total.errors += progress.errors;
+            total.logical_bytes_reclaimed += progress.logical_bytes_reclaimed;
+            total.recovered_logical_bytes += progress.recovered_logical_bytes;
+            total.details.extend(progress.details);
+            total.verification_context_retained = progress.verification_context_retained;
+            request.cursor = progress.next;
+            if total.errors != 0 || request.cursor.is_none() {
+                return total;
+            }
+        }
+        panic!("collection sweep did not finish: {total:?}");
+    }
+
     fn cached_prefix(namespace: &Arc<Namespace>, token: &str) -> (CollectionRequest, u32) {
         let mut request = CollectionRequest {
             policy_version: namespace.policy().unwrap().version,
@@ -1173,6 +1199,12 @@ mod tests {
         ] {
             let original = vec![b'a'; 96 * 1024];
             let (_temp, namespace, _object, path) = authenticated_fixture(&original);
+            let mut policy = namespace.policy().unwrap();
+            // Keep a surviving prefix for the post-I/O mutation instead of unlinking.
+            policy.policy.collection.max_delete_bytes = 64 * 1024;
+            namespace
+                .update_policy(policy.version, policy.policy)
+                .unwrap();
             let fault = namespace
                 .install_test_fault(Specification {
                     point,
@@ -1182,7 +1214,7 @@ mod tests {
                 })
                 .unwrap();
             let result = std::thread::scope(|scope| {
-                let worker = scope.spawn(|| pass(&namespace, "macos-prefix-barrier"));
+                let worker = scope.spawn(|| sweep(&namespace, "macos-prefix-barrier"));
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut reached = false;
                 while Instant::now() < deadline {
@@ -1217,7 +1249,7 @@ mod tests {
                 0
             );
             assert!(!result.verification_context_retained);
-            let recovered = pass(&namespace, "macos-prefix-recovery");
+            let recovered = sweep(&namespace, "macos-prefix-recovery");
             assert_eq!(recovered.errors, 1, "{point:?}: {recovered:?}");
             assert_eq!(
                 recovered.logical_bytes_reclaimed + recovered.recovered_logical_bytes,
@@ -1783,6 +1815,10 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let mut policy = crate::managed::policy::fixture_policy();
             policy.collection.chunk_bytes = 4096;
+            // A budget below the payload makes verification span passes and keeps
+            // the first intent a tail truncation; a member that fits the budget
+            // would be unlinked in one step instead.
+            policy.collection.max_delete_bytes = 8191;
             policy.collection.max_pages = 64;
             let namespace =
                 Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
@@ -1835,7 +1871,7 @@ mod tests {
                     },
                 })
                 .unwrap();
-            let interrupted = pass(&namespace, "intent");
+            let interrupted = sweep(&namespace, "intent");
             assert_eq!(interrupted.errors, 1, "{interrupted:?}");
             assert_eq!(interrupted.logical_bytes_reclaimed, 0);
             let path = namespace
@@ -1850,7 +1886,7 @@ mod tests {
             } else {
                 std::fs::write(&path, vec![b'b'; changed_length as usize]).unwrap();
             }
-            let resumed = pass(&namespace, "resume");
+            let resumed = sweep(&namespace, "resume");
             if authentic_truncation {
                 assert_eq!(resumed.errors, 0, "{resumed:?}");
                 assert_eq!(resumed.recovered_logical_bytes, 4096);
@@ -1875,6 +1911,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn verified_member_within_the_byte_budget_is_unlinked_in_one_step() {
+        let payload = vec![b'a'; 40_000];
+        let (_temp, namespace, object, path) = authenticated_fixture(&payload);
+        let progress = pass(&namespace, "unlink");
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        assert_eq!(progress.removed, 1, "{progress:?}");
+        // Chunked truncation would need ten 4 KiB steps for this member alone.
+        assert!(progress.pages < 10, "{progress:?}");
+        assert!(progress.logical_bytes_reclaimed >= payload.len() as u64);
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::Removed
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_reclaims_deleted_member_proofs_before_the_object_is_removed() {
+        let payload = vec![b'a'; 32 * 1024];
+        let (_temp, namespace, object, path) = authenticated_fixture(&payload);
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.collection.max_delete_bytes = payload.len() as u64;
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+        let proof_count = |name: &str| -> u64 {
+            namespace
+                .read(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT count(*) FROM member_seals WHERE object_id=?1 AND name=?2",
+                        params![object.id.as_str(), name],
+                        |row| super::super::catalog::unsigned(row, 0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let payload_proofs = proof_count("payload.bin");
+        let header_proofs = proof_count("object.json");
+        assert!(payload_proofs > 0 && header_proofs > 0);
+
+        let first = pass(&namespace, "partial-unlink");
+        assert_eq!(first.errors, 0, "{first:?}");
+        assert_eq!(first.logical_bytes_reclaimed, payload.len() as u64);
+        assert_eq!(first.removed, 0);
+        assert!(!path.exists());
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::PendingDeletion
+        );
+        let cleanup = namespace
+            .recover_pass(Some(super::super::RecoveryCursor {
+                phase: 5,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(cleanup.issues.is_empty(), "{cleanup:?}");
+        assert_eq!(u64::from(cleanup.cleanup.proof_rows), payload_proofs);
+        assert_eq!(cleanup.cleanup.member_rows, 0);
+        assert_eq!(proof_count("payload.bin"), 0);
+        assert_eq!(proof_count("object.json"), header_proofs);
+
+        let second = pass(&namespace, "finish-unlink");
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.removed, 1);
+        assert_eq!(
+            first.logical_bytes_reclaimed + second.logical_bytes_reclaimed,
+            object.logical_bytes
+        );
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::Removed
+        );
     }
 
     #[test]
@@ -2944,7 +3055,9 @@ impl Namespace {
             let remaining =
                 pass.request.bounds.max_delete_bytes - pass.progress.logical_bytes_reclaimed;
             let chunk = self.policy()?.policy.collection.chunk_bytes.min(remaining);
-            let target = if current <= chunk {
+            // A fully verified member that fits the remaining budget is unlinked in one
+            // step; chunked tail truncation is only needed for larger members.
+            let target = if current <= remaining {
                 0
             } else {
                 current

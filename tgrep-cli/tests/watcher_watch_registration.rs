@@ -238,8 +238,12 @@ fn assert_polling_server_refreshes(mode_args: &[&str]) {
         );
         thread::sleep(Duration::from_millis(50));
     }
+    // Disk evidence is published before the live reader and cache are swapped.
+    assert!(
+        wait_for_no_match(port, "poll_added_marker", Duration::from_secs(15)),
+        "poll did not publish the deletion to search results"
+    );
     assert_eq!(search_matches(port, "poll_modified_marker"), 1);
-    assert_eq!(search_matches(port, "poll_added_marker"), 0);
     let status = server_status(port);
     assert_eq!(status["watch_mode_active"], "poll");
     assert!(status["last_reconcile_error"].is_null());

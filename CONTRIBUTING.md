@@ -36,10 +36,10 @@ cargo build --release
 
 After the version bump is merged and CI passes, open **Actions > Release >
 Run workflow**, select **main**, and enter the tag matching the workspace
-version in `Cargo.toml`, for example `v1.2.9`. The equivalent CLI command is:
+version in `Cargo.toml`, for example `v1.3.0`. The equivalent CLI command is:
 
 ```bash
-gh workflow run release.yml --repo microsoft/tgrep --ref main -f tag=v1.2.9
+gh workflow run release.yml --repo microsoft/tgrep --ref main -f tag=v1.3.0
 ```
 
 The workflow validates the version, creates a missing tag at the exact commit
@@ -72,7 +72,12 @@ the publish step creates a missing tag and a tag named like a branch (such as
 
 The CI workflow runs on PRs and pushes to `main`, weekly on Monday at 08:00 UTC,
 and manually with **Actions > CI > Run workflow**. Its native Linux, macOS and
-Windows matrix is fail-fast disabled and bounded to 40 minutes per test job.
+Windows x64/ARM64 test matrix is fail-fast disabled and bounded to 40 minutes
+per test job. The `windows-11-arm` job verifies an ARM64 runner and the native
+`aarch64-pc-windows-msvc` Rust host before running the same locked workspace,
+managed lifecycle, pinned legacy compatibility and vendored tests as Windows x64.
+Both Windows architectures retain control-flow guard, static CRT and
+`/DYNAMICBASE`; the x64-only `/CETCOMPAT` linker flag is not passed on ARM64.
 Existing Rust and Python agent integration coverage is retained. Workspace
 builds/tests are locked; the separately excluded `vendor/ignore` manifest runs
 its upstream unit/integration tests **and doctests** on each OS at version

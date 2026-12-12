@@ -61,19 +61,24 @@ mod tests {
         let namespace =
             Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
         namespace.activate().unwrap();
+        let (object, path) = retired_payload(&namespace, "authentication-input", bytes);
+        (temp, namespace, object, path)
+    }
+
+    fn retired_payload(
+        namespace: &Arc<Namespace>,
+        token: &str,
+        bytes: &[u8],
+    ) -> (ObjectRecord, std::path::PathBuf) {
         let operation = namespace
-            .accept_system_operation(
-                Token::parse("authentication-input").unwrap(),
-                "build",
-                serde_json::json!({}),
-            )
+            .accept_system_operation(Token::parse(token).unwrap(), "build", serde_json::json!({}))
             .unwrap();
         let permit = namespace
             .reserve(
                 &operation.id,
                 None,
                 WorkRequest {
-                    allocation_version: 1,
+                    allocation_version: namespace.allocation().unwrap().version,
                     staging_bytes: 1024 * 1024,
                     private_bytes: 1024 * 1024,
                     slots: 1,
@@ -104,7 +109,7 @@ mod tests {
             .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
             .unwrap();
         let object = namespace.object(&object.id).unwrap();
-        (temp, namespace, object, path)
+        (object, path)
     }
 
     #[cfg(windows)]
@@ -360,6 +365,64 @@ mod tests {
             namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"],
             8192
         );
+    }
+
+    #[test]
+    fn a_competing_traversal_skips_rather_than_discarding_a_retained_proof() {
+        let (_temp, namespace, retained, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        let (other, other_path) = retired_payload(&namespace, "other-input", &[b'b'; 4096]);
+        // The verdict must not depend on how long a loaded host takes between
+        // passes: the retained proof stays valid for the whole test.
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.work.cursor_lifetime_ms = 24 * 60 * 60 * 1000;
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let paused = request.cursor.clone().unwrap();
+        assert_eq!(paused.current.as_ref(), Some(&retained.id));
+        let competing = request_pass(
+            &namespace,
+            &CollectionRequest {
+                bounds: CollectionBounds::from_policy(
+                    &namespace.policy().unwrap().policy.collection,
+                ),
+                cursor: Some(CollectionCursor {
+                    current: Some(other.id.clone()),
+                    current_use: Some(namespace.object(&other.id).unwrap().use_sequence),
+                    ..paused
+                }),
+                ..request.clone()
+            },
+            "competing",
+        );
+        assert_eq!(competing.errors, 0, "{competing:?}");
+        assert_eq!(competing.verification_restarts, 0, "{competing:?}");
+        assert!(!competing.verification_context_retained);
+        assert_eq!(competing.skipped, 1);
+        assert_eq!(competing.details[0].object, other.id);
+        assert_eq!(competing.details[0].reasons, ["member-verifier-retained"]);
+        assert!(namespace.object(&other.id).unwrap().error.is_none());
+        assert!(other_path.exists());
+        assert_eq!(
+            namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"],
+            4096
+        );
+
+        let resumed = request_pass(&namespace, &request, "resume");
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(
+            namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"],
+            8192
+        );
+
+        let drained = sweep(&namespace, "drain");
+        assert_eq!(drained.errors, 0, "{drained:?}");
+        for id in [&retained.id, &other.id] {
+            assert_eq!(namespace.object(id).unwrap().state, ObjectState::Removed);
+        }
     }
 
     #[test]
@@ -1633,7 +1696,10 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let mut policy = crate::managed::policy::fixture_policy();
-        policy.retention = crate::managed::policy::Retention::Bounded { target_bytes: 1 };
+        // Stay under target: an over-target namespace waives this grace.
+        policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
         policy.collection.generation_grace_ms = 1000;
         policy.collection.max_pages = 64;
         let mut namespace =
@@ -1712,6 +1778,95 @@ mod tests {
         assert_eq!(
             namespace.object(&object.id).unwrap().state,
             ObjectState::Removed
+        );
+    }
+
+    #[test]
+    fn over_target_storage_reclaims_the_least_recent_unreferenced_generation_before_its_grace() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
+        policy.collection.generation_grace_ms = 86_400_000;
+        policy.collection.max_pages = 64;
+        policy.collection.max_delete_bytes = 8 * MIB;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let generations = (0..2)
+            .map(|index| {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("generation-{index}")).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                let permit = namespace
+                    .reserve(
+                        &operation.id,
+                        None,
+                        WorkRequest {
+                            allocation_version: 1,
+                            staging_bytes: 8 * MIB,
+                            private_bytes: MIB,
+                            slots: 1,
+                        },
+                    )
+                    .unwrap();
+                let (object, pin) = namespace
+                    .create_object(ObjectKind::Generation, None, &permit)
+                    .unwrap();
+                let mut writer = crate::managed::work::ChargedWriter::new(
+                    Arc::clone(&pin),
+                    "payload.bin",
+                    Arc::clone(&permit),
+                )
+                .unwrap();
+                writer.write_all(&vec![b'g'; 4 * MIB as usize]).unwrap();
+                writer.sync_all().unwrap();
+                drop(writer);
+                namespace.publish_object(&object.id, None, None).unwrap();
+                drop((pin, permit));
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
+                    .unwrap();
+                object.id
+            })
+            .collect::<Vec<_>>();
+        let state = |id: &Id| namespace.object(id).unwrap().state;
+
+        let under = sweep(&namespace, "under-target");
+        assert_eq!(under.logical_bytes_reclaimed, 0, "{under:?}");
+        assert!(
+            generations
+                .iter()
+                .all(|id| state(id) == ObjectState::Published)
+        );
+
+        // Removing one generation restores the target, with headroom for
+        // catalog growth while the pass journals its deletion.
+        let known = namespace.work_usage().unwrap().storage.known_logical_bytes;
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: known - 2 * MIB,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        let over = sweep(&namespace, "over-target");
+        assert_eq!(over.errors, 0, "{over:?}");
+        assert_eq!(state(&generations[0]), ObjectState::Removed, "{over:?}");
+        assert_eq!(state(&generations[1]), ObjectState::Published, "{over:?}");
+        assert_eq!(
+            namespace
+                .work_usage()
+                .unwrap()
+                .storage
+                .known_budget_shortfall_bytes,
+            Some(0)
         );
     }
 
@@ -2316,6 +2471,15 @@ impl Namespace {
         } else {
             0
         };
+        // An unprotected generation or checkpoint is only a reuse cache. Once
+        // known storage exceeds the effective target, holding it for the idle
+        // grace keeps the namespace over target, so the least-recently-used
+        // traversal may reclaim it until the target is met again.
+        let grace = if grace != 0 && self.over_storage_target()? {
+            0
+        } else {
+            grace
+        };
         let previous: Option<IdleEvidence> = object
             .idle_evidence
             .clone()
@@ -2348,6 +2512,14 @@ impl Namespace {
             result.eligible = true;
         }
         Ok(result)
+    }
+
+    fn over_storage_target(&self) -> Result<bool> {
+        Ok(self
+            .work_usage()?
+            .storage
+            .known_budget_shortfall_bytes
+            .is_some_and(|bytes| bytes > 0))
     }
 
     pub fn eligibility(&self, id: &Id) -> Result<Eligibility> {
@@ -2636,6 +2808,13 @@ impl Namespace {
             );
             match result {
                 Ok(true) => {
+                    if verification
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.object() == &id)
+                    {
+                        verification.context.take();
+                    }
                     cursor.current = None;
                     cursor.after_use = cursor
                         .current_use
@@ -2645,7 +2824,14 @@ impl Namespace {
                 }
                 Ok(false) => break,
                 Err(error) => {
-                    if verification.context.take().is_some() {
+                    // Another traversal may own a retained proof for a different
+                    // object; only this object's context is invalidated here.
+                    if verification
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.object() == &id)
+                    {
+                        verification.context.take();
                         progress.verification_restarts += 1;
                     }
                     if error.category == ErrorCategory::Cancelled {
@@ -2662,12 +2848,20 @@ impl Namespace {
                     let deferred = error.category == ErrorCategory::Busy
                         && error.retryable
                         && error.reason_code == "control-verifier-active";
-                    progress.errors += u32::from(!deferred);
+                    // Another traversal's unexpired proof is skipped like an
+                    // object with active readers; that traversal finishes it.
+                    let retained_elsewhere = error.category == ErrorCategory::Busy
+                        && error.reason_code == "member-verifier-retained";
+                    progress.errors += u32::from(!deferred && !retained_elsewhere);
                     if progress.details.len() < policy.policy.work.page_objects as usize {
                         progress.details.push(CollectionSkip {
                             object: id.clone(),
                             reasons: vec![error.reason_code.clone()],
-                            error: Some(serde_json::to_value(&error)?),
+                            error: if retained_elsewhere {
+                                None
+                            } else {
+                                Some(serde_json::to_value(&error)?)
+                            },
                         });
                     } else {
                         progress.omitted_skip_details += 1;
@@ -2675,15 +2869,17 @@ impl Namespace {
                     if deferred {
                         break;
                     }
-                    self.collection_transaction(
-                        operation,
-                        &mut progress,
-                        |transaction, _progress| {
-                            let mut object = object_row(transaction, &id)?;
-                            object.error = Some(serde_json::to_value(&error)?);
-                            save_object(transaction, &mut object)
-                        },
-                    )?;
+                    if !retained_elsewhere {
+                        self.collection_transaction(
+                            operation,
+                            &mut progress,
+                            |transaction, _progress| {
+                                let mut object = object_row(transaction, &id)?;
+                                object.error = Some(serde_json::to_value(&error)?);
+                                save_object(transaction, &mut object)
+                            },
+                        )?;
+                    }
                     cursor.current = None;
                     cursor.after_use = cursor
                         .current_use
@@ -2693,6 +2889,13 @@ impl Namespace {
                 }
             }
         }
+        // The single verification slot may hold another traversal's proof;
+        // report and discard only the context this traversal will resume.
+        let owned = !complete
+            && verification
+                .context
+                .as_ref()
+                .is_some_and(|context| cursor.current.as_ref() == Some(context.object()));
         progress.next = if complete { None } else { Some(cursor) };
         progress.elapsed_nanos = Some(
             u64::try_from(start.elapsed().as_nanos())
@@ -2700,19 +2903,19 @@ impl Namespace {
         );
         progress.elapsed_budget_exceeded =
             Some(start.elapsed() > Duration::from_millis(request.bounds.max_duration_ms));
-        if progress.cancelled {
+        if progress.cancelled && owned {
             verification.context.take();
         }
-        progress.verification_context_retained = verification.context.is_some();
+        progress.verification_context_retained = owned && !progress.cancelled;
         self.fault(
             super::faults::Point::CollectionBeforeComplete,
             Some(operation),
         )?;
         self.save_collection_progress(operation, &mut progress, true)?;
-        if progress.cancelled {
+        if progress.cancelled && owned {
             verification.context.take();
         }
-        verification.keep = !progress.cancelled;
+        verification.keep = true;
         Ok(progress)
     }
 
@@ -3001,6 +3204,13 @@ impl Namespace {
             }
             Err(error) => return Err(error),
         };
+        if pass
+            .context
+            .as_ref()
+            .is_some_and(|context| context.retained_for_other(&object.id, pass.request))
+        {
+            return Err(Error::busy("member-verifier-retained"));
+        }
         let mut verification = pass.context.take();
         if let Some(context) = verification.as_mut()
             && !context.matches(&object.id, &member, pass.request)

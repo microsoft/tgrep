@@ -248,6 +248,8 @@ pub struct Namespace {
     pub(crate) reconciliation: super::work::ReconciliationResources,
     pub(crate) catalog_metrics: super::work::CatalogMetrics,
     pub(crate) work_revision: AtomicU64,
+    /// Largest staging limit an operation exhausted in this process.
+    pub(crate) exhausted_staging: AtomicU64,
     pub(crate) clock: Arc<dyn super::clock::Clock>,
     #[cfg(any(test, feature = "managed-test-hooks"))]
     pub(super) faults: super::faults::Faults,
@@ -458,6 +460,7 @@ impl Namespace {
             reconciliation: super::work::ReconciliationResources::default(),
             catalog_metrics: super::work::CatalogMetrics::default(),
             work_revision: AtomicU64::new(1),
+            exhausted_staging: AtomicU64::new(0),
             directory,
             objects,
             guards,
@@ -541,6 +544,7 @@ impl Namespace {
             reconciliation: super::work::ReconciliationResources::default(),
             catalog_metrics: super::work::CatalogMetrics::default(),
             work_revision: AtomicU64::new(1),
+            exhausted_staging: AtomicU64::new(0),
             objects: directory.child("objects")?,
             guards: directory.child("guards")?,
             owners: directory.child("owners")?,

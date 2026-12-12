@@ -352,6 +352,19 @@ impl Verification {
             && self.expires > Instant::now()
     }
 
+    pub(super) fn object(&self) -> &Id {
+        &self.object
+    }
+
+    /// Whether this context is another object's unexpired, still-valid proof.
+    /// Another traversal may resume it, so replacing it would discard work.
+    pub(super) fn retained_for_other(&self, object: &Id, request: &CollectionRequest) -> bool {
+        self.object != *object
+            && self.policy_version == request.policy_version
+            && self.allocation_version == request.allocation_version
+            && self.expires > Instant::now()
+    }
+
     fn same_member(&self, object: &Id, member: &FileRecord) -> bool {
         self.object == *object
             && self.name == member.name

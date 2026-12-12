@@ -928,6 +928,11 @@ impl RetrySchedule {
 /// the base retry interval, because retiring a checkpoint can make its
 /// generations collectable only in a later sweep. Sweeping stops once a whole
 /// sweep changes nothing, and the retry schedule then backs off.
+///
+/// A continuation that retained a partially verified member also resumes at
+/// the base interval. Its proof lives only for the policy's cursor lifetime,
+/// so pacing it at a grown backoff would discard the proof before every pass
+/// and re-verify the same prefix forever.
 fn collection_pass_completed(
     progress: CollectionProgress,
     now: Instant,
@@ -940,7 +945,8 @@ fn collection_pass_completed(
         || progress.recovered_objects != 0
         || progress.logical_bytes_reclaimed != 0
         || progress.recovered_logical_bytes != 0;
-    schedule.completed(now, *sweep_changed, progress.next.is_some());
+    let verifying = progress.verification_context_retained && progress.next.is_some();
+    schedule.completed(now, *sweep_changed || verifying, progress.next.is_some());
     if progress.next.is_none() {
         *requested |= *sweep_changed;
         *sweep_changed = false;
@@ -4028,6 +4034,37 @@ mod scheduling_tests {
         );
         assert!(!requested, "a sweep that changes nothing stops sweeping");
         assert_eq!(schedule.delay(base), base * 2);
+    }
+
+    #[test]
+    fn retained_verification_continues_at_the_base_retry() {
+        let base = Duration::from_millis(100);
+        let now = Instant::now();
+        let mut schedule = RetrySchedule::default();
+        let (mut changed, mut requested) = (false, false);
+        for _ in 0..8 {
+            collection_pass_completed(
+                CollectionProgress::default(),
+                now,
+                &mut schedule,
+                &mut changed,
+                &mut requested,
+            );
+        }
+        assert_eq!(schedule.delay(base), base * 64);
+        let retained = CollectionProgress {
+            verification_context_retained: true,
+            next: Some(managed::CollectionCursor::default()),
+            ..CollectionProgress::default()
+        };
+        let next =
+            collection_pass_completed(retained, now, &mut schedule, &mut changed, &mut requested);
+        assert!(next.is_some() && !changed && !requested);
+        assert_eq!(
+            schedule.delay(base),
+            base,
+            "a retained proof expires after the cursor lifetime, so its continuation must not wait out the idle backoff"
+        );
     }
 
     #[test]

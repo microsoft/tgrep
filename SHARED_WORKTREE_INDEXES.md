@@ -1026,6 +1026,13 @@ attachment rather than silently omitting an eligible large file.
 
 For bounded retention, replace `retention` with
 `{"mode":"bounded","target_bytes":1073741824}`. Only managed storage accepts it.
+While known storage exceeds the effective target (the smaller of `target_bytes`
+and the allocation's `storage_bytes`), collection waives `generation_grace_ms`
+and `checkpoint_grace_ms` for a published generation or checkpoint that no
+reference, reservation, preparation owner or retain-all policy protects. Such an
+object is only a reuse cache. Traversal visits least recently used objects
+first and rechecks the target for each one, so the waiver ends once the
+namespace is back under target.
 For automatic advancement, replace `advancement` with:
 
 ```json
@@ -1102,6 +1109,17 @@ observed/unavailable results; sparse/compressed allocation is not inferred from
 logical length. Namespace memory is process-local admitted/retained capacity
 and mappings, **not an RSS cap**. A coordinator must budget multiple namespaces
 and its other processes independently.
+
+A view operation (attachment, refresh or migration) asks for
+`staging_bytes / workers` of staging. When that does not fit the allocation's
+remaining `storage_bytes`, even
+after reclaiming catalog WAL frames, the view may instead reserve the remaining
+headroom. The headroom must cover twice the namespace's largest published
+generation plus its largest published checkpoint, and exceed every staging
+reservation that this process has already seen exhausted. Before any generation
+is published there is no estimate, so the view still needs its full share. An
+underestimate ends in retryable `reserved-staging-exhausted` pressure, the same
+class as the refusal it replaces.
 
 ### Bounded managed reconciliation
 
@@ -1792,7 +1810,11 @@ completes after any of its passes retired, removed or recovered something, the
 daemon starts another traversal at the base interval instead of waiting for
 the periodic schedule: retiring a checkpoint can make its generations
 collectable only in a later traversal. Traversals repeat until one changes
-nothing. Catalog transactions that change
+nothing. A pass that ends with its verification context retained also
+continues at the base interval: that context is discarded once idle for
+`cursor_lifetime_ms`, and a backed-off continuation would restart the same
+member's verification from its first byte every time. Keep `retry_ms` well
+below `cursor_lifetime_ms`. Catalog transactions that change
 no rows do not invalidate workers' cached operation control.
 
 Reclamation throughput follows these bounds, not free space. Before a member's
@@ -1919,6 +1941,14 @@ If this admission conflict interrupts a collection unit, its typed Busy detail
 is reported as a skip, not a failed deletion. The continuation retains that
 exact object, including any already credited member removals; it never reports
 the object's removal complete until its remaining control cleanup finishes.
+
+A namespace retains at most one member verification context. A traversal that
+reaches a different object while another traversal's proof is still valid for
+the current versions skips that object with retryable Busy
+`member-verifier-retained` instead of discarding the proof. The skip records no
+object error and does not count as a pass error; a pass invalidates or reports
+as retained only a context for an object it owns. Otherwise two traversals
+could alternately discard each other's proof and never finish either member.
 
 Native evidence is checked around each verification page and immediately before
 destructive I/O:

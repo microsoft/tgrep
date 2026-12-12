@@ -172,10 +172,36 @@ impl Daemon {
     }
 
     fn start_with_home(root: &Path, storage: &Path, options: &[&str], home: Option<&Path>) -> Self {
-        let log = storage.join(format!(
+        let log = Self::log_path(storage);
+        let stderr = fs::File::create(&log).unwrap();
+        Self::launch(root, storage, options, home, log, stderr.into())
+    }
+
+    /// Starts a daemon whose stderr is a pipe nobody reads, as a shared daemon
+    /// sees once the process that spawned it exits. Its log stays empty.
+    fn start_with_closed_stderr(root: &Path, storage: &Path, options: &[&str]) -> Self {
+        let log = Self::log_path(storage);
+        fs::File::create(&log).unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Self::launch(root, storage, options, None, log, writer.into())
+    }
+
+    fn log_path(storage: &Path) -> PathBuf {
+        storage.join(format!(
             "daemon-{}.log",
             LEASE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))
+    }
+
+    fn launch(
+        root: &Path,
+        storage: &Path,
+        options: &[&str],
+        home: Option<&Path>,
+        log: PathBuf,
+        stderr: Stdio,
+    ) -> Self {
         let stdout_log = log.with_extension("stdout");
         let marker_path = tgrep_core::generations::Repository::discover(root)
             .unwrap()
@@ -203,7 +229,7 @@ impl Daemon {
                 ])
                 .args(options)
                 .stdout(fs::File::create(&stdout_log).unwrap())
-                .stderr(fs::File::create(&log).unwrap()),
+                .stderr(stderr),
         );
         let mut daemon = Self {
             child,
@@ -219,11 +245,12 @@ impl Daemon {
                 "daemon readiness timed out: {}",
                 fs::read_to_string(&log).unwrap()
             );
-            assert!(
-                daemon.child.try_wait().unwrap().is_none(),
-                "daemon exited: {}",
-                fs::read_to_string(&log).unwrap()
-            );
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!(
+                    "daemon exited ({status}): {}",
+                    fs::read_to_string(&log).unwrap()
+                );
+            }
             if let Ok(bytes) = fs::read(&marker_path)
                 && let Ok(marker) = serde_json::from_slice::<Value>(&bytes)
                 && marker["pid"] == daemon.child.id()

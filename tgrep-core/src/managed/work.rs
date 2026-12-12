@@ -134,6 +134,28 @@ fn reserved_usage(
     })
 }
 
+/// Staging a view operation is expected to write: its namespace's largest
+/// published generation plus checkpoint, doubled for build-stage spill. There
+/// is no estimate before a generation is published.
+fn view_staging_estimate(connection: &rusqlite::Connection) -> Result<Option<u64>> {
+    let (generation, checkpoint): (Option<i64>, i64) = connection.query_row(
+        "SELECT max(CASE WHEN kind='generation' THEN json_extract(record,'$.logical_bytes') END),
+                coalesce(max(CASE WHEN kind='checkpoint' THEN json_extract(record,'$.logical_bytes') END),0)
+         FROM objects WHERE state='published' AND kind IN ('generation','checkpoint')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some(generation) = generation else {
+        return Ok(None);
+    };
+    let bytes =
+        |value: i64| u64::try_from(value).map_err(|_| Error::corrupt("negative object size"));
+    Ok(bytes(generation)?
+        .checked_add(bytes(checkpoint)?)
+        .and_then(|total| total.checked_mul(2))
+        .map(|total| total.max(1)))
+}
+
 impl Namespace {
     pub(crate) fn check_operation_lifetime(
         &self,
@@ -295,6 +317,7 @@ impl Namespace {
             .as_ref()
             .map(|versioned| versioned.policy.work.minimum_private_bytes())
             .transpose()?;
+        let view = private_minimum.is_some();
         let versioned = match view_policy {
             Some(versioned) => versioned,
             None => self.policy()?,
@@ -347,6 +370,7 @@ impl Namespace {
         let mut memory = self.memory.lock()?;
         let mut wal_reclaimed = false;
         loop {
+            let fit_staging = view && wal_reclaimed;
             let admitted = self.transaction(|transaction| {
                 ensure_admission(transaction)?;
                 let current: u64 = transaction.query_row(
@@ -414,12 +438,25 @@ impl Namespace {
                     }
                 }
                 if let Some(limit) = allocation.storage_bytes.filter(|_| !reclamation) {
-                    let wanted = usage
-                        .storage
-                        .charged_overlap_logical_bytes
-                        .checked_add(record.request.staging_bytes);
-                    if wanted.is_none_or(|value| value > limit) {
-                        return Err(Error::pressure("namespace-storage-allocation"));
+                    let headroom =
+                        limit.saturating_sub(usage.storage.charged_overlap_logical_bytes);
+                    if headroom < record.request.staging_bytes {
+                        // The policy's staging is a ceiling, not a need: a view
+                        // may instead take the remaining storage when that still
+                        // covers its estimate and more than a reservation that
+                        // already ran out.
+                        let exhausted = self.exhausted_staging.load(Ordering::Relaxed);
+                        let estimate = if fit_staging {
+                            view_staging_estimate(transaction)?
+                        } else {
+                            None
+                        };
+                        match estimate {
+                            Some(estimate) if headroom >= estimate && headroom > exhausted => {
+                                record.request.staging_bytes = headroom;
+                            }
+                            _ => return Err(Error::pressure("namespace-storage-allocation")),
+                        }
                     }
                 }
                 transaction.execute(
@@ -443,7 +480,9 @@ impl Namespace {
                     if error.reason_code == "namespace-storage-allocation" && !wal_reclaimed =>
                 {
                     wal_reclaimed = true;
-                    if !self.truncate_catalog_wal()? {
+                    // Views retry even without reclaimed frames: the retry may
+                    // fit a smaller staging reservation.
+                    if !self.truncate_catalog_wal()? && !view {
                         return Err(error);
                     }
                 }
@@ -1155,7 +1194,13 @@ impl WorkPermit {
                 used.checked_add(amount)
                     .filter(|total| *total <= self.staging_limit())
             })
-            .map_err(|_| Error::pressure("reserved-staging-exhausted"))?;
+            .map_err(|_| {
+                // A smaller view reservation cannot succeed where this one ran out.
+                self.namespace
+                    .exhausted_staging
+                    .fetch_max(self.staging_limit(), Ordering::Relaxed);
+                Error::pressure("reserved-staging-exhausted")
+            })?;
         Ok(())
     }
 
@@ -1241,7 +1286,7 @@ impl Drop for WorkPermit {
         if !self.finished.load(Ordering::Acquire)
             && let Err(error) = self.finish()
         {
-            eprintln!(
+            crate::diagnostic!(
                 "managed reservation {} remains for recovery: {error}",
                 self.record.id
             );
@@ -1271,7 +1316,7 @@ impl Drop for WorkPermit {
                 }
                 Ok(())
             }) {
-                eprintln!(
+                crate::diagnostic!(
                     "managed reservation {} needs instance recovery: {recording}",
                     self.record.id
                 );
@@ -1476,7 +1521,7 @@ impl Drop for ChargedWriter {
         })();
         if let Err(error) = result {
             self.permit.inventory_failed.store(true, Ordering::Release);
-            eprintln!(
+            crate::diagnostic!(
                 "managed producer {} keeps its reservation after inventory failure: {error}",
                 self._pin.id
             );
@@ -1779,6 +1824,101 @@ pub(crate) mod tests {
             Err(error) if error.category == ErrorCategory::StaleVersion
         ));
         assert_eq!(namespace.work_usage().unwrap().reservations, 0);
+    }
+
+    #[test]
+    fn view_admission_fits_staging_to_storage_headroom_above_its_estimate() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("published-build").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let permit = namespace
+            .reserve(
+                &operation.id,
+                None,
+                WorkRequest {
+                    allocation_version: 1,
+                    staging_bytes: 8 * MIB,
+                    private_bytes: MIB,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        let (generation, pin) = namespace
+            .create_object(ObjectKind::Generation, None, &permit)
+            .unwrap();
+        let mut writer =
+            ChargedWriter::new(Arc::clone(&pin), "payload.bin", Arc::clone(&permit)).unwrap();
+        writer.write_all(&vec![b'a'; 4 * MIB as usize]).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        namespace
+            .publish_object(&generation.id, None, None)
+            .unwrap();
+        drop(permit);
+        namespace
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
+            .unwrap();
+
+        let policy = namespace.policy().unwrap().policy;
+        let requested = (policy.work.staging_bytes / u64::from(policy.work.workers))
+            .min(namespace.allocation().unwrap().staging_bytes);
+        assert!(requested > 16 * MIB);
+        let view = |token: &str, headroom: u64| {
+            namespace.truncate_catalog_wal().unwrap();
+            let charged = namespace
+                .work_usage()
+                .unwrap()
+                .storage
+                .charged_overlap_logical_bytes;
+            let mut allocation = namespace.allocation().unwrap();
+            allocation.storage_bytes = Some(charged + headroom);
+            let allocation = namespace
+                .update_allocation(allocation.version, allocation)
+                .unwrap();
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace.reserve_view(&operation.id, None, allocation.version)
+        };
+        let refused = |result: Result<Arc<WorkPermit>>| {
+            assert!(matches!(
+                result,
+                Err(error) if error.reason_code == "namespace-storage-allocation"
+            ));
+        };
+
+        // Twice the published generation is the estimate.
+        refused(view("below-estimate", 6 * MIB));
+        let fitted = view("above-estimate", 16 * MIB).unwrap();
+        let limit = fitted.staging_limit();
+        assert!(
+            (8 * MIB..=16 * MIB).contains(&limit),
+            "{limit} outside the headroom"
+        );
+        assert_eq!(
+            fitted.charge_write(limit + 1).unwrap_err().reason_code,
+            "reserved-staging-exhausted"
+        );
+        drop(fitted);
+        refused(view("below-exhausted", 15 * MIB));
+        assert!(view("above-exhausted", 24 * MIB).unwrap().staging_limit() > limit);
     }
 
     #[test]

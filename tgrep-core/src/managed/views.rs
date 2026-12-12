@@ -2406,7 +2406,7 @@ impl Drop for ViewWork<'_> {
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!(
+            crate::diagnostic!(
                 "managed view {} needs drain recovery: {error}",
                 self.slot.id
             );
@@ -2498,7 +2498,7 @@ impl Drop for ViewQuery {
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("managed query drain {} failed: {error}", self.slot.id);
+            crate::diagnostic!("managed query drain {} failed: {error}", self.slot.id);
         }
     }
 }

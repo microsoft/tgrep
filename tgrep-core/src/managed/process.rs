@@ -254,18 +254,22 @@ impl Drop for PipedProcess {
         self.input.take();
         self.output.take();
         if let Err(error) = self.child.stop() {
-            eprintln!("managed Git process cleanup failed: {error}");
+            crate::diagnostic!("managed Git process cleanup failed: {error}");
         }
         if let Some(thread) = self.output_thread.take()
             && thread.join().is_err()
         {
-            eprintln!("managed Git output worker panicked during cleanup");
+            crate::diagnostic!("managed Git output worker panicked during cleanup");
         }
         if let Some(thread) = self.error_thread.take() {
             match thread.join() {
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => eprintln!("managed Git diagnostic cleanup failed: {error}"),
-                Err(_) => eprintln!("managed Git diagnostic worker panicked during cleanup"),
+                Ok(Err(error)) => {
+                    crate::diagnostic!("managed Git diagnostic cleanup failed: {error}")
+                }
+                Err(_) => {
+                    crate::diagnostic!("managed Git diagnostic worker panicked during cleanup")
+                }
             }
         }
     }
@@ -487,7 +491,7 @@ impl OwnedChild {
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            eprintln!("owned Git process could not be reaped: {error}");
+            crate::diagnostic!("owned Git process could not be reaped: {error}");
         }
     }
 }

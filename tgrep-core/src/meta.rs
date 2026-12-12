@@ -596,7 +596,7 @@ pub fn collect_filestamps(root: &Path, paths: &[String]) -> HashMap<String, File
     let rooted = match crate::rooted::RootedDir::open(root) {
         Ok(rooted) => rooted,
         Err(error) => {
-            eprintln!(
+            crate::diagnostic!(
                 "warning: cannot collect file stamps under {}: {error}",
                 root.display()
             );
@@ -609,7 +609,7 @@ pub fn collect_filestamps(root: &Path, paths: &[String]) -> HashMap<String, File
             Ok(stamp) => Some((path.clone(), stamp)),
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                eprintln!("warning: cannot collect file stamp for {path:?}: {error}");
+                crate::diagnostic!("warning: cannot collect file stamp for {path:?}: {error}");
                 None
             }
         })

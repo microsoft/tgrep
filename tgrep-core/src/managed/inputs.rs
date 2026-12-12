@@ -133,7 +133,7 @@ impl InputControl {
                     *failure = Some(error);
                 }
             }
-            Err(_) => eprintln!("managed input failure could not be recorded: {error}"),
+            Err(_) => crate::diagnostic!("managed input failure could not be recorded: {error}"),
         }
     }
 

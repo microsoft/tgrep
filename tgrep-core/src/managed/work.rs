@@ -1241,7 +1241,7 @@ impl Drop for WorkPermit {
         if !self.finished.load(Ordering::Acquire)
             && let Err(error) = self.finish()
         {
-            eprintln!(
+            crate::diagnostic!(
                 "managed reservation {} remains for recovery: {error}",
                 self.record.id
             );
@@ -1271,7 +1271,7 @@ impl Drop for WorkPermit {
                 }
                 Ok(())
             }) {
-                eprintln!(
+                crate::diagnostic!(
                     "managed reservation {} needs instance recovery: {recording}",
                     self.record.id
                 );
@@ -1476,7 +1476,7 @@ impl Drop for ChargedWriter {
         })();
         if let Err(error) = result {
             self.permit.inventory_failed.store(true, Ordering::Release);
-            eprintln!(
+            crate::diagnostic!(
                 "managed producer {} keeps its reservation after inventory failure: {error}",
                 self._pin.id
             );

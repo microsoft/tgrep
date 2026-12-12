@@ -659,6 +659,8 @@ pub struct MetaWalkResult {
     /// Entries/metadata the walk could not inspect, or relative paths that
     /// cannot be represented losslessly in the index's Unicode path format.
     pub skipped_error: usize,
+    /// The subset of `skipped_error` caused by names that cannot be index keys.
+    pub skipped_unrepresentable: usize,
 }
 
 /// Options for [`walk_file_metadata`].
@@ -815,6 +817,7 @@ fn walk_metadata_inner(
     let visibility = std::sync::Mutex::new(crate::visibility::PathVisibility::default());
     let visibility_ignorecase = ignorecase.clone();
     let skipped_error = std::sync::atomic::AtomicUsize::new(0);
+    let skipped_unrepresentable = std::sync::atomic::AtomicUsize::new(0);
     let exclude: std::sync::Arc<Vec<String>> = std::sync::Arc::new(opts.exclude_dirs.clone());
     let filter_exclude = exclude.clone();
     let p4ignore = (!no_ignore)
@@ -899,6 +902,7 @@ fn walk_metadata_inner(
         let ignore_files = &ignore_files;
         let visibility = &visibility;
         let skipped_error = &skipped_error;
+        let skipped_unrepresentable = &skipped_unrepresentable;
         let failure = &failure;
         let memory = &memory;
         Box::new(move |entry| {
@@ -941,10 +945,22 @@ fn walk_metadata_inner(
             }
             // Never convert a native name into another file's path. Validate
             // directories too, before recording visibility or descending.
-            let relative = match entry.path().strip_prefix(&root).ok().and_then(Path::to_str) {
-                Some(relative) if cfg!(windows) || !relative.contains('\\') => relative,
-                _ => {
+            let relative = match entry.path().strip_prefix(&root) {
+                Ok(relative) => relative,
+                Err(_) => {
                     skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return if is_dir {
+                        ignore::WalkState::Skip
+                    } else {
+                        ignore::WalkState::Continue
+                    };
+                }
+            };
+            let relative = match index_key(relative) {
+                Some(relative) => relative,
+                None => {
+                    skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    skipped_unrepresentable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return if is_dir {
                         ignore::WalkState::Skip
                     } else {
@@ -976,7 +992,7 @@ fn walk_metadata_inner(
 
             let path = entry.path();
             record_visibility(visibility, &root, &entry);
-            let rel_path = relative.replace('\\', "/");
+            let rel_path = relative;
 
             if is_binary_extension(path) {
                 // Managed reconciliation plans verification batches by size.
@@ -1071,6 +1087,7 @@ fn walk_metadata_inner(
             visibility,
             whitelisted_hidden,
             skipped_error: skipped_error.into_inner(),
+            skipped_unrepresentable: skipped_unrepresentable.into_inner(),
         },
         memory,
         matcher,

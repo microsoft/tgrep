@@ -7555,11 +7555,18 @@ fn refresh_stale_locked(
     #[cfg(not(test))]
     let _ = run_test_hooks;
 
-    if walk.skipped_error > 0 {
+    if walk.skipped_unrepresentable > 0 {
+        eprintln!(
+            "[trace] stale check: skipped {} paths whose names an index cannot represent",
+            walk.skipped_unrepresentable
+        );
+    }
+    let inspection_errors = walk.skipped_error - walk.skipped_unrepresentable;
+    if inspection_errors > 0 {
         eprintln!(
             "[trace] warning: stale check could not inspect {} filesystem entries \
              (walk: {walk_ms}ms); keeping the old index",
-            walk.skipped_error
+            inspection_errors
         );
         return false;
     }
@@ -8390,7 +8397,7 @@ fn background_index_build_in_pool(state: &Arc<ServerState>, root: &Path, index_d
             max_file_size: state.max_file_size,
         },
     );
-    let metadata_errors = walk_meta.skipped_error;
+    let metadata_errors = walk_meta.skipped_error - walk_meta.skipped_unrepresentable;
     let visibility = if metadata_errors == 0 {
         walk_meta.visibility
     } else {
@@ -14069,6 +14076,80 @@ mod tests {
             classify_file_changes(&current, &stamps, &std::collections::HashSet::new(), false);
         assert_eq!(changed.len() + added.len(), 1);
         assert!(added.contains(&"locked.bin".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_reconciliation_skips_unrepresentable_names_and_updates_supported_files() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let index_dir = root.join(".tgrep");
+        std::fs::write(root.join("changed.txt"), "old_marker\n").unwrap();
+        std::fs::write(root.join("deleted.txt"), "deleted_marker\n").unwrap();
+        std::fs::write(
+            root.join(std::ffi::OsStr::new("\\")),
+            "unsupported_marker\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join(r"unsupported\directory")).unwrap();
+        std::fs::write(
+            root.join(r"unsupported\directory/child.txt"),
+            "unsupported_marker\n",
+        )
+        .unwrap();
+        builder::build_index(&root, Some(&index_dir), true, false, &[]).unwrap();
+        let state = test_server_state_from_index(&root, &index_dir);
+
+        std::fs::write(root.join("changed.txt"), "updated_marker\n").unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("added.txt"), "added_marker\n").unwrap();
+
+        assert!(background_refresh_stale(&state, &root, &index_dir, false));
+        for (pattern, expected) in [
+            ("updated_marker", 1),
+            ("added_marker", 1),
+            ("old_marker", 0),
+            ("deleted_marker", 0),
+            ("unsupported_marker", 0),
+        ] {
+            let response: serde_json::Value = serde_json::from_str(&handle_search(
+                None,
+                &serde_json::json!({"pattern": pattern}),
+                &state,
+            ))
+            .unwrap();
+            assert_eq!(response["result"]["num_matches"], expected, "{response}");
+        }
+        assert!(background_refresh_stale(&state, &root, &index_dir, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrepresentable_names_do_not_hide_real_walk_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::write(
+            root.join(std::ffi::OsStr::new("\\")),
+            "unsupported_marker\n",
+        )
+        .unwrap();
+        let unreadable = root.join("locked");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::write(unreadable.join("source.txt"), "locked_marker\n").unwrap();
+        let index_dir = root.join(".tgrep");
+        let state = test_server_state(&root, &index_dir);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&unreadable).is_ok() {
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let completed = background_refresh_stale(&state, &root, &index_dir, false);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!completed);
+        assert!(background_refresh_stale(&state, &root, &index_dir, false));
     }
 
     /// A walk error must not leave the watcher gated forever.

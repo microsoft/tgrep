@@ -659,7 +659,9 @@ pub struct MetaWalkResult {
     /// Entries/metadata the walk could not inspect, or relative paths that
     /// cannot be represented losslessly in the index's Unicode path format.
     pub skipped_error: usize,
-    /// The subset of `skipped_error` caused by names that cannot be index keys.
+    /// The subset of `skipped_error` caused by names that cannot be index keys,
+    /// including errors attached to those skipped entries (such as a malformed
+    /// ignore file inside an unrepresentable directory).
     pub skipped_unrepresentable: usize,
 }
 
@@ -923,9 +925,8 @@ fn walk_metadata_inner(
                 }
             };
 
-            if entry.error().is_some() {
-                skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            let attached_errors = usize::from(entry.error().is_some());
+            skipped_error.fetch_add(attached_errors, std::sync::atomic::Ordering::Relaxed);
 
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             if is_dir && should_skip_dir(&entry, &exclude) {
@@ -960,7 +961,11 @@ fn walk_metadata_inner(
                 Some(relative) => relative,
                 None => {
                     skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    skipped_unrepresentable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // An attached error (such as a malformed ignore file in
+                    // this directory) cannot affect anything indexed, because
+                    // the entry and its descendants are skipped.
+                    skipped_unrepresentable
+                        .fetch_add(1 + attached_errors, std::sync::atomic::Ordering::Relaxed);
                     return if is_dir {
                         ignore::WalkState::Skip
                     } else {
@@ -1143,6 +1148,26 @@ mod tests {
             assert_eq!(walk.files, vec![dir.path().join("a/b.txt")]);
             assert_eq!(walk.listed_files, walk.files);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_walk_attributes_skipped_directory_ignore_errors_to_unrepresentable_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(r"bad\dir")).unwrap();
+        std::fs::write(dir.path().join(r"bad\dir/.ignore"), "a[z-a]\n").unwrap();
+        std::fs::write(dir.path().join(r"bad\dir/child.txt"), "x").unwrap();
+        let walk = walk_file_metadata(dir.path(), &MetaWalkOptions::default());
+        assert!(walk.files.is_empty());
+        assert_eq!(walk.skipped_error, 2);
+        assert_eq!(walk.skipped_unrepresentable, 2);
+
+        // The same malformed file under a representable name is a real error.
+        std::fs::create_dir(dir.path().join("good")).unwrap();
+        std::fs::write(dir.path().join("good/.ignore"), "a[z-a]\n").unwrap();
+        let walk = walk_file_metadata(dir.path(), &MetaWalkOptions::default());
+        assert_eq!(walk.skipped_error, 3);
+        assert_eq!(walk.skipped_unrepresentable, 2);
     }
 
     #[test]

@@ -7557,7 +7557,8 @@ fn refresh_stale_locked(
 
     if walk.skipped_unrepresentable > 0 {
         eprintln!(
-            "[trace] stale check: skipped {} paths whose names an index cannot represent",
+            "[trace] stale check: ignored {} walk errors for paths whose names an index \
+             cannot represent",
             walk.skipped_unrepresentable
         );
     }
@@ -14092,6 +14093,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(root.join(r"unsupported\directory")).unwrap();
+        std::fs::write(root.join(r"unsupported\directory/.ignore"), "a[z-a]\n").unwrap();
         std::fs::write(
             root.join(r"unsupported\directory/child.txt"),
             "unsupported_marker\n",

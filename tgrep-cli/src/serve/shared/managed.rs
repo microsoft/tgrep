@@ -932,7 +932,9 @@ impl RetrySchedule {
 /// A continuation that retained a partially verified member also resumes at
 /// the base interval. Its proof lives only for the policy's cursor lifetime,
 /// so pacing it at a grown backoff would discard the proof before every pass
-/// and re-verify the same prefix forever.
+/// and re-verify the same prefix forever. Retaining a proof is not progress:
+/// the backoff exponent is kept, so a traversal that finishes without
+/// reclaiming anything still backs off from where it was.
 fn collection_pass_completed(
     progress: CollectionProgress,
     now: Instant,
@@ -945,8 +947,10 @@ fn collection_pass_completed(
         || progress.recovered_objects != 0
         || progress.logical_bytes_reclaimed != 0
         || progress.recovered_logical_bytes != 0;
-    let verifying = progress.verification_context_retained && progress.next.is_some();
-    schedule.completed(now, *sweep_changed || verifying, progress.next.is_some());
+    schedule.completed(now, *sweep_changed, progress.next.is_some());
+    if progress.verification_context_retained && progress.next.is_some() {
+        schedule.request();
+    }
     if progress.next.is_none() {
         *requested |= *sweep_changed;
         *sweep_changed = false;
@@ -4042,7 +4046,7 @@ mod scheduling_tests {
         let now = Instant::now();
         let mut schedule = RetrySchedule::default();
         let (mut changed, mut requested) = (false, false);
-        for _ in 0..8 {
+        for _ in 0..3 {
             collection_pass_completed(
                 CollectionProgress::default(),
                 now,
@@ -4051,7 +4055,7 @@ mod scheduling_tests {
                 &mut requested,
             );
         }
-        assert_eq!(schedule.delay(base), base * 64);
+        assert_eq!(schedule.delay(base), base * 8);
         let retained = CollectionProgress {
             verification_context_retained: true,
             next: Some(managed::CollectionCursor::default()),
@@ -4064,6 +4068,20 @@ mod scheduling_tests {
             schedule.delay(base),
             base,
             "a retained proof expires after the cursor lifetime, so its continuation must not wait out the idle backoff"
+        );
+
+        collection_pass_completed(
+            CollectionProgress::default(),
+            now + base,
+            &mut schedule,
+            &mut changed,
+            &mut requested,
+        );
+        assert!(!changed && !requested);
+        assert_eq!(
+            schedule.delay(base),
+            base * 16,
+            "a verification that reclaims nothing keeps backing off from the exponent it started with"
         );
     }
 

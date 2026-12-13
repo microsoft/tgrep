@@ -370,7 +370,6 @@ impl Namespace {
         let mut memory = self.memory.lock()?;
         let mut wal_reclaimed = false;
         loop {
-            let fit_staging = view && wal_reclaimed;
             let admitted = self.transaction(|transaction| {
                 ensure_admission(transaction)?;
                 let current: u64 = transaction.query_row(
@@ -411,11 +410,44 @@ impl Namespace {
                         return Err(Error::pressure("private-work-allocation"));
                     }
                 }
+                let staging_limit = allocation.staging_bytes.min(policy.work.staging_bytes);
+                if view {
+                    // The policy's staging is a ceiling, not a need: a view may
+                    // instead take the smaller of the remaining staging quota and
+                    // storage headroom when that still covers its estimate and
+                    // more than a reservation that already ran out. Storage is
+                    // fitted only once a WAL checkpoint could reclaim catalog bytes.
+                    let mut room = staging_limit.saturating_sub(usage.reserved_staging_bytes);
+                    let mut shortage = "staging-allocation";
+                    if let Some(limit) = allocation.storage_bytes {
+                        let headroom =
+                            limit.saturating_sub(usage.storage.charged_overlap_logical_bytes);
+                        if headroom < room {
+                            room = headroom;
+                            shortage = "namespace-storage-allocation";
+                        }
+                    }
+                    if room < record.request.staging_bytes {
+                        let exhausted = self.exhausted_staging.load(Ordering::Relaxed);
+                        let estimate =
+                            if shortage == "namespace-storage-allocation" && !wal_reclaimed {
+                                None
+                            } else {
+                                view_staging_estimate(transaction)?
+                            };
+                        match estimate {
+                            Some(estimate) if room >= estimate && room > exhausted => {
+                                record.request.staging_bytes = room;
+                            }
+                            _ => return Err(Error::pressure(shortage)),
+                        }
+                    }
+                }
                 for (used, wanted, limit, reason) in [
                     (
                         usage.reserved_staging_bytes,
                         record.request.staging_bytes,
-                        allocation.staging_bytes.min(policy.work.staging_bytes),
+                        staging_limit,
                         "staging-allocation",
                     ),
                     (
@@ -438,25 +470,12 @@ impl Namespace {
                     }
                 }
                 if let Some(limit) = allocation.storage_bytes.filter(|_| !reclamation) {
-                    let headroom =
-                        limit.saturating_sub(usage.storage.charged_overlap_logical_bytes);
-                    if headroom < record.request.staging_bytes {
-                        // The policy's staging is a ceiling, not a need: a view
-                        // may instead take the remaining storage when that still
-                        // covers its estimate and more than a reservation that
-                        // already ran out.
-                        let exhausted = self.exhausted_staging.load(Ordering::Relaxed);
-                        let estimate = if fit_staging {
-                            view_staging_estimate(transaction)?
-                        } else {
-                            None
-                        };
-                        match estimate {
-                            Some(estimate) if headroom >= estimate && headroom > exhausted => {
-                                record.request.staging_bytes = headroom;
-                            }
-                            _ => return Err(Error::pressure("namespace-storage-allocation")),
-                        }
+                    let wanted = usage
+                        .storage
+                        .charged_overlap_logical_bytes
+                        .checked_add(record.request.staging_bytes);
+                    if wanted.is_none_or(|value| value > limit) {
+                        return Err(Error::pressure("namespace-storage-allocation"));
                     }
                 }
                 transaction.execute(
@@ -1826,9 +1845,9 @@ pub(crate) mod tests {
         assert_eq!(namespace.work_usage().unwrap().reservations, 0);
     }
 
-    #[test]
-    fn view_admission_fits_staging_to_storage_headroom_above_its_estimate() {
-        const MIB: u64 = 1024 * 1024;
+    /// A namespace whose only published generation holds `bytes`, so a view's
+    /// staging estimate is twice that.
+    fn published_generation(bytes: u64) -> (tempfile::TempDir, Arc<Namespace>) {
         let temp = tempfile::tempdir().unwrap();
         let namespace = Namespace::initialize_identity(
             &"a".repeat(64),
@@ -1850,8 +1869,8 @@ pub(crate) mod tests {
                 None,
                 WorkRequest {
                     allocation_version: 1,
-                    staging_bytes: 8 * MIB,
-                    private_bytes: MIB,
+                    staging_bytes: 2 * bytes,
+                    private_bytes: 1024 * 1024,
                     slots: 1,
                 },
             )
@@ -1861,7 +1880,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut writer =
             ChargedWriter::new(Arc::clone(&pin), "payload.bin", Arc::clone(&permit)).unwrap();
-        writer.write_all(&vec![b'a'; 4 * MIB as usize]).unwrap();
+        writer.write_all(&vec![b'a'; bytes as usize]).unwrap();
         writer.sync_all().unwrap();
         drop(writer);
         namespace
@@ -1871,6 +1890,13 @@ pub(crate) mod tests {
         namespace
             .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
             .unwrap();
+        (temp, namespace)
+    }
+
+    #[test]
+    fn view_admission_fits_staging_to_storage_headroom_above_its_estimate() {
+        const MIB: u64 = 1024 * 1024;
+        let (_temp, namespace) = published_generation(4 * MIB);
 
         let policy = namespace.policy().unwrap().policy;
         let requested = (policy.work.staging_bytes / u64::from(policy.work.workers))
@@ -1919,6 +1945,57 @@ pub(crate) mod tests {
         drop(fitted);
         refused(view("below-exhausted", 15 * MIB));
         assert!(view("above-exhausted", 24 * MIB).unwrap().staging_limit() > limit);
+    }
+
+    #[test]
+    fn view_admission_fits_staging_to_the_remaining_staging_quota() {
+        const MIB: u64 = 1024 * 1024;
+        let (_temp, namespace) = published_generation(2 * MIB);
+        let mut allocation = namespace.allocation().unwrap();
+        allocation.staging_bytes = 16 * MIB;
+        let allocation = namespace
+            .update_allocation(allocation.version, allocation)
+            .unwrap();
+        let operation = |token: &str| {
+            namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap()
+                .id
+        };
+        let hold = |token: &str, staging_bytes: u64| {
+            namespace
+                .reserve(
+                    &operation(token),
+                    None,
+                    WorkRequest {
+                        allocation_version: allocation.version,
+                        staging_bytes,
+                        private_bytes: MIB,
+                        slots: 1,
+                    },
+                )
+                .unwrap()
+        };
+
+        // The view's 16 MiB share exceeds the 8 MiB the holder leaves, which
+        // still covers the 4 MiB estimate.
+        let holder = hold("half-staging", 8 * MIB);
+        let fitted = namespace
+            .reserve_view(&operation("fitted"), None, allocation.version)
+            .unwrap();
+        assert_eq!(fitted.staging_limit(), 8 * MIB);
+        drop((fitted, holder));
+
+        let holder = hold("most-staging", 13 * MIB);
+        assert!(matches!(
+            namespace.reserve_view(&operation("below-estimate"), None, allocation.version),
+            Err(error) if error.reason_code == "staging-allocation"
+        ));
+        drop(holder);
     }
 
     #[test]

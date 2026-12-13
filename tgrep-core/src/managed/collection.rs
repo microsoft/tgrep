@@ -25,6 +25,7 @@ pub struct ReferenceCount {
 mod tests {
     use super::*;
     use crate::managed::faults::{Action, Point, Specification};
+    use crate::managed::policy::Retention;
     use crate::managed::{Token, WorkRequest};
     use std::io::Write;
 
@@ -61,14 +62,21 @@ mod tests {
         let namespace =
             Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
         namespace.activate().unwrap();
-        let (object, path) = retired_payload(&namespace, "authentication-input", bytes);
+        let (object, path) = payload(
+            &namespace,
+            "authentication-input",
+            bytes,
+            ObjectState::Retired,
+        );
         (temp, namespace, object, path)
     }
 
-    fn retired_payload(
+    /// A sealed build stage holding `bytes`, left `Published` or `Retired`.
+    fn payload(
         namespace: &Arc<Namespace>,
         token: &str,
         bytes: &[u8],
+        state: ObjectState,
     ) -> (ObjectRecord, std::path::PathBuf) {
         let operation = namespace
             .accept_system_operation(Token::parse(token).unwrap(), "build", serde_json::json!({}))
@@ -97,18 +105,26 @@ mod tests {
         .unwrap();
         writer.write_all(bytes).unwrap();
         writer.sync_all().unwrap();
-        drop((writer, pin, permit));
+        drop(writer);
+        let published = state == ObjectState::Published;
+        if published {
+            namespace.publish_object(&object.id, None, None).unwrap();
+        }
+        drop((pin, permit));
+        if state == ObjectState::Retired {
+            namespace
+                .transaction(|transaction| {
+                    let mut object = object_row(transaction, &object.id)?;
+                    object.state = ObjectState::Retired;
+                    save_object(transaction, &mut object)
+                })
+                .unwrap();
+        }
         namespace
-            .transaction(|transaction| {
-                let mut object = object_row(transaction, &object.id)?;
-                object.state = ObjectState::Retired;
-                save_object(transaction, &mut object)
-            })
-            .unwrap();
-        namespace
-            .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), published)
             .unwrap();
         let object = namespace.object(&object.id).unwrap();
+        assert_eq!(object.state, state);
         (object, path)
     }
 
@@ -371,7 +387,12 @@ mod tests {
     fn a_competing_traversal_skips_rather_than_discarding_a_retained_proof() {
         let (_temp, namespace, retained, _path) =
             authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
-        let (other, other_path) = retired_payload(&namespace, "other-input", &[b'b'; 4096]);
+        let (other, other_path) = payload(
+            &namespace,
+            "other-input",
+            &[b'b'; 4096],
+            ObjectState::Retired,
+        );
         // The verdict must not depend on how long a loaded host takes between
         // passes: the retained proof stays valid for the whole test.
         let mut policy = namespace.policy().unwrap();
@@ -425,6 +446,155 @@ mod tests {
         }
     }
 
+    /// Keeps a retained proof valid for the whole test, so the verdict does not
+    /// depend on how long a loaded host takes between passes.
+    fn retain_proofs_for_a_day(namespace: &Namespace, retention: Option<Retention>) {
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.work.cursor_lifetime_ms = 24 * 60 * 60 * 1000;
+        if let Some(retention) = retention {
+            policy.policy.retention = retention;
+        }
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+    }
+
+    fn verified_prefix_bytes(namespace: &Namespace) -> serde_json::Value {
+        namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"].clone()
+    }
+
+    #[test]
+    fn a_pass_that_cannot_reserve_work_keeps_the_retained_proof() {
+        let (_temp, namespace, _object, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let holder = namespace
+            .accept_system_operation(
+                Token::parse("slot-holder").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let slots = namespace
+            .reserve(
+                &holder.id,
+                None,
+                WorkRequest {
+                    allocation_version: request.allocation_version,
+                    staging_bytes: 4096,
+                    private_bytes: 4096,
+                    slots: namespace.policy().unwrap().policy.work.workers,
+                },
+            )
+            .unwrap();
+        let starved = namespace
+            .accept_system_operation(
+                Token::parse("starved").unwrap(),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+            .unwrap();
+        let error = namespace.collect_pass(&starved.id, &request).unwrap_err();
+        assert_eq!(error.reason_code, "work-slot-allocation", "{error:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+
+        drop(slots);
+        let resumed = request_pass(&namespace, &request, "resume");
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
+        let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let pin = super::super::lifetime::ObjectGuard::acquire(
+            &namespace.header().namespace,
+            &namespace.directory,
+            &namespace.guards,
+            &namespace.objects,
+            &object.id,
+            object.guard_identity.as_ref().unwrap(),
+        )
+        .unwrap();
+        let pinned = request_pass(&namespace, &request, "pinned");
+        assert_eq!(pinned.errors, 0, "{pinned:?}");
+        assert_eq!(pinned.skipped, 1, "{pinned:?}");
+        assert_eq!(pinned.details[0].reasons, ["object-readers-active"]);
+        assert!(pinned.verification_context_retained, "{pinned:?}");
+        assert_eq!(
+            pinned
+                .next
+                .as_ref()
+                .and_then(|cursor| cursor.current.as_ref()),
+            Some(&object.id)
+        );
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+
+        drop(pin);
+        let resumed = request_pass(
+            &namespace,
+            &CollectionRequest {
+                cursor: pinned.next,
+                ..request
+            },
+            "resume",
+        );
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_retained_proof_leaves_another_published_object_published() {
+        let (_temp, namespace, retained, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        let (other, other_path) = payload(
+            &namespace,
+            "published-input",
+            &[b'b'; 4096],
+            ObjectState::Published,
+        );
+        // Under a target this large a published build stage is still eligible.
+        retain_proofs_for_a_day(
+            &namespace,
+            Some(Retention::Bounded {
+                target_bytes: 1 << 40,
+            }),
+        );
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let paused = request.cursor.clone().unwrap();
+        assert_eq!(paused.current.as_ref(), Some(&retained.id));
+        let competing = request_pass(
+            &namespace,
+            &CollectionRequest {
+                bounds: CollectionBounds::from_policy(
+                    &namespace.policy().unwrap().policy.collection,
+                ),
+                cursor: Some(CollectionCursor {
+                    current: Some(other.id.clone()),
+                    current_use: Some(namespace.object(&other.id).unwrap().use_sequence),
+                    ..paused
+                }),
+                ..request
+            },
+            "competing",
+        );
+        assert_eq!(competing.errors, 0, "{competing:?}");
+        assert_eq!(competing.retired, 0, "{competing:?}");
+        assert_eq!(competing.details[0].object, other.id);
+        assert_eq!(competing.details[0].reasons, ["member-verifier-retained"]);
+        assert_eq!(
+            namespace.object(&other.id).unwrap().state,
+            ObjectState::Published
+        );
+        assert!(other_path.exists());
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+    }
+
     #[test]
     fn policy_and_allocation_versions_restart_cached_prefix_authentication() {
         for policy_change in [false, true] {
@@ -432,17 +602,15 @@ mod tests {
                 authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
             cached_prefix(&namespace, "initial");
             let inspection = {
-                let mut active = namespace.active_verification().unwrap();
-                let file = active
+                let active = namespace.active_verification().unwrap();
+                active
                     .context
                     .as_ref()
                     .unwrap()
                     .native
                     .file
                     .try_clone()
-                    .unwrap();
-                active.keep = true;
-                file
+                    .unwrap()
             };
             if policy_change {
                 let policy = namespace.policy().unwrap();
@@ -465,7 +633,6 @@ mod tests {
         let mut active = namespace.active_verification().unwrap();
         let expires = &mut active.context.as_mut().unwrap().expires;
         *expires -= elapsed.min(expires.saturating_duration_since(Instant::now()));
-        active.keep = true;
     }
 
     #[test]
@@ -535,14 +702,13 @@ mod tests {
     fn idle_shutdown_discards_cached_proof_but_an_active_verifier_keeps_admission_open() {
         let (_temp, namespace, _object, path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         cached_prefix(&namespace, "initial");
-        let mut active = namespace.active_verification().unwrap();
+        let active = namespace.active_verification().unwrap();
         let busy = namespace
             .stop_if_idle(crate::managed::ExternalWork::default())
             .unwrap();
         assert!(!busy.stopping);
         assert!(busy.verification_active);
         assert!(!namespace.stop_is_committed().unwrap());
-        active.keep = true;
         drop(active);
         let idle = namespace
             .stop_if_idle(crate::managed::ExternalWork::default())
@@ -2915,7 +3081,6 @@ impl Namespace {
         if progress.cancelled && owned {
             verification.context.take();
         }
-        verification.keep = true;
         Ok(progress)
     }
 
@@ -2948,7 +3113,14 @@ impl Namespace {
                 } else {
                     pass.progress.omitted_skip_details += 1;
                 }
-                return Ok(true);
+                // A reader's pin outlives a page (an inventory cursor holds it
+                // until the cursor expires). Pause on this object's own proof
+                // so the next pass resumes it; once the proof expires the
+                // object is skipped like any other.
+                return Ok(!pass
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.current_for(id, pass.request)));
             }
             Err(error) => return Err(error),
         };
@@ -2966,6 +3138,16 @@ impl Namespace {
                 pass.progress.omitted_skip_details += 1;
             }
             return Ok(true);
+        }
+        // The single verification slot cannot verify this object's members
+        // while it keeps another traversal's proof, so leave the object
+        // untouched rather than withdrawing it without deleting anything.
+        if pass
+            .context
+            .as_ref()
+            .is_some_and(|context| context.retained_for_other(id, pass.request))
+        {
+            return Err(Error::busy("member-verifier-retained"));
         }
         let directory = checked_directory(self, &object)?;
         if !matches!(
@@ -3204,13 +3386,6 @@ impl Namespace {
             }
             Err(error) => return Err(error),
         };
-        if pass
-            .context
-            .as_ref()
-            .is_some_and(|context| context.retained_for_other(&object.id, pass.request))
-        {
-            return Err(Error::busy("member-verifier-retained"));
-        }
         let mut verification = pass.context.take();
         if let Some(context) = verification.as_mut()
             && !context.matches(&object.id, &member, pass.request)

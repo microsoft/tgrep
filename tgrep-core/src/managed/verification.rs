@@ -21,17 +21,11 @@ pub(super) const MEMORY_BYTES: u64 = super::authentication_native::SETUP_MEMORY
     + BLOCK_BYTES as u64
     + 16 * 1024;
 
+/// Exclusive use of the single verification slot. The slot may hold another
+/// traversal's resumable proof, so releasing it keeps whatever it holds; the
+/// paths that invalidate a proof discard it explicitly.
 pub(super) struct Active<'a> {
     pub(super) context: MutexGuard<'a, Option<Verification>>,
-    pub(super) keep: bool,
-}
-
-impl Drop for Active<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.context.take();
-        }
-    }
 }
 
 pub(super) struct Pass<'a> {
@@ -346,21 +340,26 @@ impl Verification {
         member: &FileRecord,
         request: &CollectionRequest,
     ) -> bool {
-        self.same_member(object, member)
-            && self.policy_version == request.policy_version
-            && self.allocation_version == request.allocation_version
-            && self.expires > Instant::now()
+        self.same_member(object, member) && self.current(request)
     }
 
     pub(super) fn object(&self) -> &Id {
         &self.object
     }
 
+    /// Whether this context is `object`'s unexpired, still-valid proof.
+    pub(super) fn current_for(&self, object: &Id, request: &CollectionRequest) -> bool {
+        self.object == *object && self.current(request)
+    }
+
     /// Whether this context is another object's unexpired, still-valid proof.
     /// Another traversal may resume it, so replacing it would discard work.
     pub(super) fn retained_for_other(&self, object: &Id, request: &CollectionRequest) -> bool {
-        self.object != *object
-            && self.policy_version == request.policy_version
+        self.object != *object && self.current(request)
+    }
+
+    fn current(&self, request: &CollectionRequest) -> bool {
+        self.policy_version == request.policy_version
             && self.allocation_version == request.allocation_version
             && self.expires > Instant::now()
     }
@@ -575,10 +574,7 @@ impl Namespace {
             TryLockError::WouldBlock => Error::busy("member-verifier-active"),
             TryLockError::Poisoned(_) => Error::corrupt("member verification cache poisoned"),
         })?;
-        Ok(Active {
-            context,
-            keep: false,
-        })
+        Ok(Active { context })
     }
 
     pub(super) fn discard_idle_verification(&self, expired_only: bool) -> Result<bool> {

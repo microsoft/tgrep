@@ -1111,10 +1111,10 @@ and mappings, **not an RSS cap**. A coordinator must budget multiple namespaces
 and its other processes independently.
 
 A view operation (attachment, refresh or migration) asks for
-`staging_bytes / workers` of staging. When that does not fit the allocation's
-remaining `storage_bytes`, even
-after reclaiming catalog WAL frames, the view may instead reserve the remaining
-headroom. The headroom must cover twice the namespace's largest published
+`staging_bytes / workers` of staging. When that does not fit the staging quota
+left after other reservations, or the allocation's remaining `storage_bytes`
+even after reclaiming catalog WAL frames, the view may instead reserve the
+smaller of the two. That room must cover twice the namespace's largest published
 generation plus its largest published checkpoint, and exceed every staging
 reservation that this process has already seen exhausted. Before any generation
 is published there is no estimate, so the view still needs its full share. An
@@ -1813,7 +1813,9 @@ collectable only in a later traversal. Traversals repeat until one changes
 nothing. A pass that ends with its verification context retained also
 continues at the base interval: that context is discarded once idle for
 `cursor_lifetime_ms`, and a backed-off continuation would restart the same
-member's verification from its first byte every time. Keep `retry_ms` well
+member's verification from its first byte every time. Retaining a proof is not
+progress: it keeps the current backoff, so a traversal that then finishes
+without reclaiming anything still backs off. Keep `retry_ms` well
 below `cursor_lifetime_ms`. Catalog transactions that change
 no rows do not invalidate workers' cached operation control.
 
@@ -1945,10 +1947,13 @@ the object's removal complete until its remaining control cleanup finishes.
 A namespace retains at most one member verification context. A traversal that
 reaches a different object while another traversal's proof is still valid for
 the current versions skips that object with retryable Busy
-`member-verifier-retained` instead of discarding the proof. The skip records no
-object error and does not count as a pass error; a pass invalidates or reports
-as retained only a context for an object it owns. Otherwise two traversals
-could alternately discard each other's proof and never finish either member.
+`member-verifier-retained` before retiring it, instead of discarding the proof.
+The skip records no object error and does not count as a pass error; a pass
+invalidates or reports as retained only a context for an object it owns.
+Otherwise two traversals could alternately discard each other's proof and never
+finish either member. A pass that stops early, for example because a reader
+pins the member or its work reservation is refused, keeps its own proof for the
+next pass.
 
 Native evidence is checked around each verification page and immediately before
 destructive I/O:

@@ -32,6 +32,51 @@ fn search(state: &ServerState, pattern: &str) -> serde_json::Value {
     .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn background_build_completes_with_unrepresentable_names() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    std::fs::write(root.join("normal.txt"), "supported_marker\n").unwrap();
+    std::fs::write(
+        root.join(std::ffi::OsStr::new("\\")),
+        "unsupported_marker\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join(r"unsupported\directory")).unwrap();
+    std::fs::write(
+        root.join(r"unsupported\directory/child.txt"),
+        "unsupported_marker\n",
+    )
+    .unwrap();
+    let mut state = tests::test_server_state(&root, &temp.path().join("index"));
+    Arc::get_mut(&mut state).unwrap().watch_enabled = false;
+    state.indexing.store(true, Ordering::SeqCst);
+
+    background_index_build(&state, &root, &state.index_dir);
+
+    assert!(!state.indexing.load(Ordering::SeqCst));
+    assert!(state.index_build_error.lock().unwrap().is_none());
+    assert!(state.hidden_complete.load(Ordering::SeqCst));
+    assert!(state.filename_index_ready.load(Ordering::SeqCst));
+    assert_eq!(
+        search(&state, "supported_marker")["result"]["num_matches"],
+        1
+    );
+    assert_eq!(
+        search(&state, "unsupported_marker")["result"]["num_matches"],
+        0
+    );
+    assert!(background_refresh_stale(
+        &state,
+        &root,
+        &state.index_dir,
+        false
+    ));
+}
+
 #[test]
 fn checkpoint_failure_preserves_progress_and_reconciles_on_resume() {
     let temp = TempDir::new().unwrap();

@@ -2038,6 +2038,7 @@ mod tests {
 
     #[test]
     fn reclaimable_catalog_wal_does_not_waive_generation_grace() {
+        use crate::managed::faults::Stage;
         const MIB: u64 = 1024 * 1024;
         let temp = tempfile::tempdir().unwrap();
         let mut policy = crate::managed::policy::fixture_policy();
@@ -2107,18 +2108,53 @@ mod tests {
         namespace.truncate_catalog_wal().unwrap();
         assert_eq!(shortfall(), 0);
         // Committed catalog writes alone take known storage over the target.
-        for _ in 0..1000 {
-            if shortfall() > 0 {
-                break;
+        let grow_wal = || {
+            for _ in 0..1000 {
+                if shortfall() > 0 {
+                    break;
+                }
+                let allocation = namespace.allocation().unwrap();
+                namespace
+                    .update_allocation(allocation.version, allocation)
+                    .unwrap();
             }
-            let allocation = namespace.allocation().unwrap();
-            namespace
-                .update_allocation(allocation.version, allocation)
-                .unwrap();
-        }
-        assert!(shortfall() > 0);
+            assert!(shortfall() > 0);
+        };
+        grow_wal();
 
         let eligibility = namespace.eligibility(&generation.id).unwrap();
+        assert!(!eligibility.eligible, "{eligibility:?}");
+        assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
+        assert_eq!(shortfall(), 0);
+
+        // Another view truncates the WAL while collection measures storage, so
+        // the shortfall collection observed earlier no longer holds.
+        grow_wal();
+        let fault = namespace
+            .install_test_fault(Specification {
+                point: Point::CollectionWalObserved,
+                operation: None,
+                skip_hits: 0,
+                action: Action::Pause { timeout_ms: 10_000 },
+            })
+            .unwrap();
+        let (eligibility, reached) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| namespace.eligibility(&generation.id));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let reached = loop {
+                if namespace.test_fault_status().unwrap().unwrap().stage == Stage::Waiting {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert!(namespace.truncate_catalog_wal().unwrap());
+            namespace.release_test_fault(&fault.ticket).unwrap();
+            (worker.join().unwrap().unwrap(), reached)
+        });
+        assert!(reached, "the storage measurement did not pause");
         assert!(!eligibility.eligible, "{eligibility:?}");
         assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
         assert_eq!(shortfall(), 0);
@@ -2796,14 +2832,20 @@ impl Namespace {
                 .known_budget_shortfall_bytes
                 .unwrap_or(0))
         };
-        let bytes = shortfall()?;
         // Storage charges the catalog WAL, whose committed frames a checkpoint
         // reclaims without evicting a reuse cache. Per-object progress writes
         // refill it, so checkpoint only when the WAL could cover the shortfall.
-        Ok(bytes > 0
-            && (bytes > super::catalog_io::file_bytes(&self.directory, "catalog.sqlite-wal")?
-                || !self.truncate_catalog_wal()?
-                || shortfall()? > 0))
+        // The WAL is measured first, and any checkpoint attempt is followed by
+        // a remeasurement, so a waiver always rests on the latest shortfall,
+        // including after another view truncated the WAL.
+        let wal = super::catalog_io::file_bytes(&self.directory, "catalog.sqlite-wal")?;
+        self.fault(super::faults::Point::CollectionWalObserved, None)?;
+        let bytes = shortfall()?;
+        if bytes == 0 || bytes > wal {
+            return Ok(bytes > 0);
+        }
+        self.truncate_catalog_wal()?;
+        Ok(shortfall()? > 0)
     }
 
     pub fn eligibility(&self, id: &Id) -> Result<Eligibility> {

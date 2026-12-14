@@ -42,6 +42,7 @@ pub enum Point {
     MemberBeforeCredit,
     MemberAfterCredit,
     CollectionBeforeComplete,
+    CollectionWalObserved,
     ObjectBeforeRemove,
     ObjectAfterRemove,
     GuardAfterRemove,

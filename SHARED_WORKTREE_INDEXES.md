@@ -1027,11 +1027,13 @@ attachment rather than silently omitting an eligible large file.
 For bounded retention, replace `retention` with
 `{"mode":"bounded","target_bytes":1073741824}`. Only managed storage accepts it.
 While known storage exceeds the effective target (the smaller of `target_bytes`
-and the allocation's `storage_bytes`) even after reclaiming catalog WAL frames,
-collection waives `generation_grace_ms`
+and the allocation's `storage_bytes`), collection waives `generation_grace_ms`
 and `checkpoint_grace_ms` for a published generation or checkpoint that no
 reference, reservation, preparation owner or retain-all policy protects. Such an
-object is only a reuse cache. Traversal visits least recently used objects
+object is only a reuse cache. When the shortfall is no larger than the catalog
+WAL, collection first checkpoints the WAL and waives the grace only if storage
+is still over target; a larger shortfall skips the checkpoint, which could not
+avoid eviction. Traversal visits least recently used objects
 first and rechecks the target for each one, so the waiver ends once the
 namespace is back under target.
 For automatic advancement, replace `advancement` with:

@@ -67,7 +67,7 @@ pub(super) fn configure(connection: &Connection, read_only: bool) -> Result<()> 
     Ok(())
 }
 
-fn file_bytes(directory: &Directory, name: &str) -> Result<u64> {
+pub(super) fn file_bytes(directory: &Directory, name: &str) -> Result<u64> {
     match directory.observe_file(name) {
         Ok(file) => Ok(file.logical_bytes),
         Err(error) if error.source_io_kind() == Some(std::io::ErrorKind::NotFound) => Ok(0),

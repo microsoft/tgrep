@@ -2122,6 +2122,26 @@ mod tests {
         assert!(!eligibility.eligible, "{eligibility:?}");
         assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
         assert_eq!(shortfall(), 0);
+
+        // Once objects alone exceed the target, a checkpoint cannot avoid
+        // eviction, so the waiver keeps the WAL rather than rewriting it.
+        let wal = || {
+            std::fs::metadata(namespace.path().join("catalog.sqlite-wal"))
+                .unwrap()
+                .len()
+        };
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = Retention::Bounded {
+            target_bytes: MIB / 2,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        let retained = wal();
+        assert!(retained > 0 && shortfall() > retained);
+        let eligibility = namespace.eligibility(&generation.id).unwrap();
+        assert!(eligibility.eligible, "{eligibility:?}");
+        assert_eq!(wal(), retained);
     }
 
     #[test]
@@ -2769,16 +2789,21 @@ impl Namespace {
     }
 
     fn over_storage_target(&self) -> Result<bool> {
-        let over = || -> Result<bool> {
+        let shortfall = || -> Result<u64> {
             Ok(self
                 .work_usage()?
                 .storage
                 .known_budget_shortfall_bytes
-                .is_some_and(|bytes| bytes > 0))
+                .unwrap_or(0))
         };
+        let bytes = shortfall()?;
         // Storage charges the catalog WAL, whose committed frames a checkpoint
-        // reclaims without evicting a reuse cache.
-        Ok(over()? && (!self.truncate_catalog_wal()? || over()?))
+        // reclaims without evicting a reuse cache. Per-object progress writes
+        // refill it, so checkpoint only when the WAL could cover the shortfall.
+        Ok(bytes > 0
+            && (bytes > super::catalog_io::file_bytes(&self.directory, "catalog.sqlite-wal")?
+                || !self.truncate_catalog_wal()?
+                || shortfall()? > 0))
     }
 
     pub fn eligibility(&self, id: &Id) -> Result<Eligibility> {

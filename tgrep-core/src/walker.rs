@@ -926,7 +926,9 @@ fn walk_metadata_inner(
             };
 
             let attached_errors = usize::from(entry.error().is_some());
-            skipped_error.fetch_add(attached_errors, std::sync::atomic::Ordering::Relaxed);
+            if attached_errors != 0 {
+                skipped_error.fetch_add(attached_errors, std::sync::atomic::Ordering::Relaxed);
+            }
 
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             if is_dir && should_skip_dir(&entry, &exclude) {

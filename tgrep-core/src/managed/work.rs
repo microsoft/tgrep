@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const CONTROL_REFRESH: Duration = Duration::from_secs(1);
@@ -60,6 +60,47 @@ pub struct WorkRequest {
     pub staging_bytes: u64,
     pub private_bytes: u64,
     pub slots: u32,
+}
+
+/// What a view operation stages from: the commit it builds and the worktree
+/// input epoch it reconciles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewInputs {
+    pub(crate) commit: String,
+    pub(crate) epoch: u64,
+}
+
+/// The largest staging reservation a view's work ran out of for one set of its
+/// inputs. It is kept with the view, so other views and changed inputs never
+/// inherit it.
+#[derive(Default)]
+pub(crate) struct ExhaustedStaging(Mutex<Option<(ViewInputs, u64)>>);
+
+impl ExhaustedStaging {
+    fn bytes(&self, inputs: &ViewInputs) -> u64 {
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some((exhausted, bytes)) if exhausted == inputs => *bytes,
+            _ => 0,
+        }
+    }
+
+    fn record(&self, inputs: &ViewInputs, bytes: u64) {
+        let mut evidence = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = match &*evidence {
+            Some((exhausted, previous)) if exhausted == inputs => bytes.max(*previous),
+            _ => bytes,
+        };
+        *evidence = Some((inputs.clone(), bytes));
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+pub(crate) struct ViewStaging {
+    pub(crate) exhausted: Arc<ExhaustedStaging>,
+    pub(crate) inputs: ViewInputs,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +325,7 @@ impl Namespace {
         operation: &Id,
         owner: Option<&Id>,
         allocation_version: u64,
+        staging: ViewStaging,
     ) -> Result<Arc<WorkPermit>> {
         let versioned = self.policy()?;
         let policy = &versioned.policy;
@@ -299,7 +341,7 @@ impl Namespace {
                 private_bytes: (policy.work.private_work_bytes / u64::from(policy.work.workers))
                     .min(allocation.private_work_bytes),
             },
-            Some(versioned),
+            Some((versioned, staging)),
         )
     }
 
@@ -308,11 +350,12 @@ impl Namespace {
         operation: &Id,
         owner: Option<&Id>,
         request: WorkRequest,
-        view_policy: Option<super::VersionedPolicy>,
+        view: Option<(super::VersionedPolicy, ViewStaging)>,
     ) -> Result<Arc<WorkPermit>> {
         let admitted = Instant::now();
         let catalog_baseline = self.catalog_metrics.snapshot();
         let activity = ActivityGuard::acquire(&self.directory)?;
+        let (view_policy, view_staging) = view.unzip();
         let private_minimum = view_policy
             .as_ref()
             .map(|versioned| versioned.policy.work.minimum_private_bytes())
@@ -415,8 +458,9 @@ impl Namespace {
                     // The policy's staging is a ceiling, not a need: a view may
                     // instead take the smaller of the remaining staging quota and
                     // storage headroom when that still covers its estimate and
-                    // more than a reservation that already ran out. Storage is
-                    // fitted only once a WAL checkpoint could reclaim catalog bytes.
+                    // more than this view's work already ran out of for the same
+                    // inputs. Storage is fitted only once a WAL checkpoint could
+                    // reclaim catalog bytes.
                     let mut room = staging_limit.saturating_sub(usage.reserved_staging_bytes);
                     let mut shortage = "staging-allocation";
                     if let Some(limit) = allocation.storage_bytes {
@@ -428,7 +472,9 @@ impl Namespace {
                         }
                     }
                     if room < record.request.staging_bytes {
-                        let exhausted = self.exhausted_staging.load(Ordering::Relaxed);
+                        let exhausted = view_staging
+                            .as_ref()
+                            .map_or(0, |staging| staging.exhausted.bytes(&staging.inputs));
                         let estimate =
                             if shortage == "namespace-storage-allocation" && !wal_reclaimed {
                                 None
@@ -544,6 +590,7 @@ impl Namespace {
             peak_read_bytes: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             peak_workers: AtomicU64::new(0),
+            view_staging,
             _activity: activity,
         }))
     }
@@ -787,6 +834,7 @@ pub struct WorkPermit {
     peak_read_bytes: AtomicU64,
     read_bytes: AtomicU64,
     peak_workers: AtomicU64,
+    view_staging: Option<ViewStaging>,
     _activity: ActivityGuard,
 }
 
@@ -1214,10 +1262,13 @@ impl WorkPermit {
                     .filter(|total| *total <= self.staging_limit())
             })
             .map_err(|_| {
-                // A smaller view reservation cannot succeed where this one ran out.
-                self.namespace
-                    .exhausted_staging
-                    .fetch_max(self.staging_limit(), Ordering::Relaxed);
+                // A smaller reservation cannot succeed where this one ran out
+                // for the same view inputs.
+                if let Some(staging) = &self.view_staging {
+                    staging
+                        .exhausted
+                        .record(&staging.inputs, self.staging_limit());
+                }
                 Error::pressure("reserved-staging-exhausted")
             })?;
         Ok(())
@@ -1838,11 +1889,54 @@ pub(crate) mod tests {
         let mut changed = snapshot.policy.clone();
         changed.work.blob_bytes /= 2;
         namespace.update_policy(snapshot.version, changed).unwrap();
+        let staging = view_staging(&Arc::default(), "commit", 1);
         assert!(matches!(
-            namespace.reserve_inner(&operation, None, request, Some(snapshot)),
+            namespace.reserve_inner(&operation, None, request, Some((snapshot, staging))),
             Err(error) if error.category == ErrorCategory::StaleVersion
         ));
         assert_eq!(namespace.work_usage().unwrap().reservations, 0);
+    }
+
+    fn view_staging(exhausted: &Arc<ExhaustedStaging>, commit: &str, epoch: u64) -> ViewStaging {
+        ViewStaging {
+            exhausted: Arc::clone(exhausted),
+            inputs: ViewInputs {
+                commit: commit.into(),
+                epoch,
+            },
+        }
+    }
+
+    /// Reserve view work once the namespace allocation leaves `headroom`
+    /// bytes of storage above what is already charged.
+    fn reserve_view_with_headroom(
+        namespace: &Arc<Namespace>,
+        token: &str,
+        headroom: u64,
+        staging: ViewStaging,
+    ) -> Result<Arc<WorkPermit>> {
+        namespace.truncate_catalog_wal().unwrap();
+        let charged = namespace
+            .work_usage()
+            .unwrap()
+            .storage
+            .charged_overlap_logical_bytes;
+        let mut allocation = namespace.allocation().unwrap();
+        allocation.storage_bytes = Some(charged + headroom);
+        let allocation = namespace
+            .update_allocation(allocation.version, allocation)
+            .unwrap();
+        let operation = namespace
+            .accept_system_operation(Token::parse(token).unwrap(), "build", serde_json::json!({}))
+            .unwrap();
+        namespace.reserve_view(&operation.id, None, allocation.version, staging)
+    }
+
+    fn refused_for_storage(result: Result<Arc<WorkPermit>>) {
+        assert!(matches!(
+            result,
+            Err(error) if error.reason_code == "namespace-storage-allocation"
+        ));
     }
 
     /// A namespace whose only published generation holds `bytes`, so a view's
@@ -1902,36 +1996,18 @@ pub(crate) mod tests {
         let requested = (policy.work.staging_bytes / u64::from(policy.work.workers))
             .min(namespace.allocation().unwrap().staging_bytes);
         assert!(requested > 16 * MIB);
+        let exhausted = Arc::new(ExhaustedStaging::default());
         let view = |token: &str, headroom: u64| {
-            namespace.truncate_catalog_wal().unwrap();
-            let charged = namespace
-                .work_usage()
-                .unwrap()
-                .storage
-                .charged_overlap_logical_bytes;
-            let mut allocation = namespace.allocation().unwrap();
-            allocation.storage_bytes = Some(charged + headroom);
-            let allocation = namespace
-                .update_allocation(allocation.version, allocation)
-                .unwrap();
-            let operation = namespace
-                .accept_system_operation(
-                    Token::parse(token).unwrap(),
-                    "build",
-                    serde_json::json!({}),
-                )
-                .unwrap();
-            namespace.reserve_view(&operation.id, None, allocation.version)
-        };
-        let refused = |result: Result<Arc<WorkPermit>>| {
-            assert!(matches!(
-                result,
-                Err(error) if error.reason_code == "namespace-storage-allocation"
-            ));
+            reserve_view_with_headroom(
+                &namespace,
+                token,
+                headroom,
+                view_staging(&exhausted, "commit", 1),
+            )
         };
 
         // Twice the published generation is the estimate.
-        refused(view("below-estimate", 6 * MIB));
+        refused_for_storage(view("below-estimate", 6 * MIB));
         let fitted = view("above-estimate", 16 * MIB).unwrap();
         let limit = fitted.staging_limit();
         assert!(
@@ -1943,8 +2019,41 @@ pub(crate) mod tests {
             "reserved-staging-exhausted"
         );
         drop(fitted);
-        refused(view("below-exhausted", 15 * MIB));
+        refused_for_storage(view("below-exhausted", 15 * MIB));
         assert!(view("above-exhausted", 24 * MIB).unwrap().staging_limit() > limit);
+    }
+
+    #[test]
+    fn view_admission_forgets_exhausted_staging_for_other_views_and_inputs() {
+        const MIB: u64 = 1024 * 1024;
+        let (_temp, namespace) = published_generation(4 * MIB);
+        let exhausted = Arc::new(ExhaustedStaging::default());
+        let fitted = reserve_view_with_headroom(
+            &namespace,
+            "exhausted",
+            16 * MIB,
+            view_staging(&exhausted, "commit", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            fitted
+                .charge_write(fitted.staging_limit() + 1)
+                .unwrap_err()
+                .reason_code,
+            "reserved-staging-exhausted"
+        );
+        drop(fitted);
+        let view = |token: &str, staging: ViewStaging| {
+            reserve_view_with_headroom(&namespace, token, 15 * MIB, staging)
+        };
+
+        refused_for_storage(view("same-inputs", view_staging(&exhausted, "commit", 1)));
+        view("another-view", view_staging(&Arc::default(), "commit", 1)).unwrap();
+        view("changed-epoch", view_staging(&exhausted, "commit", 2)).unwrap();
+        view("changed-commit", view_staging(&exhausted, "other", 1)).unwrap();
+        refused_for_storage(view("still-same", view_staging(&exhausted, "commit", 1)));
+        exhausted.clear();
+        view("published", view_staging(&exhausted, "commit", 1)).unwrap();
     }
 
     #[test]
@@ -1985,14 +2094,24 @@ pub(crate) mod tests {
         // still covers the 4 MiB estimate.
         let holder = hold("half-staging", 8 * MIB);
         let fitted = namespace
-            .reserve_view(&operation("fitted"), None, allocation.version)
+            .reserve_view(
+                &operation("fitted"),
+                None,
+                allocation.version,
+                view_staging(&Arc::default(), "commit", 1),
+            )
             .unwrap();
         assert_eq!(fitted.staging_limit(), 8 * MIB);
         drop((fitted, holder));
 
         let holder = hold("most-staging", 13 * MIB);
         assert!(matches!(
-            namespace.reserve_view(&operation("below-estimate"), None, allocation.version),
+            namespace.reserve_view(
+                &operation("below-estimate"),
+                None,
+                allocation.version,
+                view_staging(&Arc::default(), "commit", 1),
+            ),
             Err(error) if error.reason_code == "staging-allocation"
         ));
         drop(holder);

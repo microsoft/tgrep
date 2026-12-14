@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 use super::catalog::{sql_integer, text, unsigned};
+use super::work::{ExhaustedStaging, ViewInputs, ViewStaging};
 use super::{
     CheckpointBinding, CommitState, CurrentPin, Error, ErrorCategory, FileIdentity, Id, Namespace,
     NativePath, OperationRecord, OperationState, OperationToken, ReferenceKind, Result, RootAnchor,
@@ -211,6 +212,7 @@ pub struct ViewSlot {
     root: PathBuf,
     namespace: Arc<Namespace>,
     epoch: AtomicU64,
+    exhausted_staging: Arc<ExhaustedStaging>,
     state: Mutex<SlotState>,
     serial: Mutex<()>,
 }
@@ -615,6 +617,7 @@ impl ViewManager {
             root: root.into(),
             namespace: Arc::clone(&self.namespace),
             epoch: AtomicU64::new(record.input_epoch),
+            exhausted_staging: Arc::default(),
             serial: Mutex::new(()),
             state: Mutex::new(SlotState {
                 current: None,
@@ -670,9 +673,21 @@ impl ViewManager {
         operation: &Id,
         owner: Option<&Id>,
         allocation_version: u64,
+        slot: &ViewSlot,
+        commit: &str,
     ) -> Result<Arc<WorkPermit>> {
-        self.namespace
-            .reserve_view(operation, owner, allocation_version)
+        self.namespace.reserve_view(
+            operation,
+            owner,
+            allocation_version,
+            ViewStaging {
+                exhausted: Arc::clone(&slot.exhausted_staging),
+                inputs: ViewInputs {
+                    commit: commit.into(),
+                    epoch: slot.epoch.load(Ordering::Acquire),
+                },
+            },
+        )
     }
 
     /// Execute an accepted job on a bounded worker, never on a query/router thread.
@@ -1072,6 +1087,8 @@ impl ViewManager {
             &operation.id,
             lease.owner.as_ref(),
             request.allocation_version,
+            &slot,
+            &record.intent()?.commit,
         )?;
         let _work = slot.begin_work(operation)?;
         let materialization = std::time::Instant::now();
@@ -1311,6 +1328,8 @@ impl ViewManager {
             &operation.id,
             Some(&request.owner),
             request.allocation_version,
+            &slot,
+            &request.target_commit,
         )?;
         let _work = slot.begin_work(operation)?;
         let (commit, _) = current.view.repository().resolve_controlled(
@@ -1440,7 +1459,13 @@ impl ViewManager {
         if record.version != expected_version {
             return Err(Error::stale_version(record.version));
         }
-        let permit = self.reserve(&operation.id, owner, allocation_version)?;
+        let permit = self.reserve(
+            &operation.id,
+            owner,
+            allocation_version,
+            &slot,
+            &record.intent()?.commit,
+        )?;
         let _work = slot.begin_work(operation)?;
         let superseded = if operation.kind == "reconcile" && verify {
             match self.verify_current(&slot, operation, &record, &permit, metadata_only)? {
@@ -1876,6 +1901,7 @@ impl ViewManager {
             }
             return Err(error);
         }
+        slot.exhausted_staging.clear();
         // Invalidation advances the common clock before taking this publication gate.
         // Eventual views already hold those invalidations as queued hints.
         if !view.stale_reads() && slot.epoch.load(Ordering::Acquire) != input {

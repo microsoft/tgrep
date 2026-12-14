@@ -2037,6 +2037,94 @@ mod tests {
     }
 
     #[test]
+    fn reclaimable_catalog_wal_does_not_waive_generation_grace() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.retention = Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
+        policy.collection.generation_grace_ms = 86_400_000;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("generation").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let permit = namespace
+            .reserve(
+                &operation.id,
+                None,
+                WorkRequest {
+                    allocation_version: 1,
+                    staging_bytes: 2 * MIB,
+                    private_bytes: MIB,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        let (generation, pin) = namespace
+            .create_object(ObjectKind::Generation, None, &permit)
+            .unwrap();
+        let mut writer = crate::managed::work::ChargedWriter::new(
+            Arc::clone(&pin),
+            "payload.bin",
+            Arc::clone(&permit),
+        )
+        .unwrap();
+        writer.write_all(&vec![b'g'; MIB as usize]).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        namespace
+            .publish_object(&generation.id, None, None)
+            .unwrap();
+        drop((pin, permit));
+        namespace
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
+            .unwrap();
+        let shortfall = || {
+            namespace
+                .work_usage()
+                .unwrap()
+                .storage
+                .known_budget_shortfall_bytes
+                .unwrap()
+        };
+
+        namespace.truncate_catalog_wal().unwrap();
+        let known = namespace.work_usage().unwrap().storage.known_logical_bytes;
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = Retention::Bounded {
+            target_bytes: known + 128 * 1024,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        namespace.truncate_catalog_wal().unwrap();
+        assert_eq!(shortfall(), 0);
+        // Committed catalog writes alone take known storage over the target.
+        for _ in 0..1000 {
+            if shortfall() > 0 {
+                break;
+            }
+            let allocation = namespace.allocation().unwrap();
+            namespace
+                .update_allocation(allocation.version, allocation)
+                .unwrap();
+        }
+        assert!(shortfall() > 0);
+
+        let eligibility = namespace.eligibility(&generation.id).unwrap();
+        assert!(!eligibility.eligible, "{eligibility:?}");
+        assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
+        assert_eq!(shortfall(), 0);
+    }
+
+    #[test]
     fn lru_traversal_excludes_new_and_moving_objects_without_losing_its_selected_order() {
         let temp = tempfile::tempdir().unwrap();
         let namespace = Namespace::initialize_identity(
@@ -2681,11 +2769,16 @@ impl Namespace {
     }
 
     fn over_storage_target(&self) -> Result<bool> {
-        Ok(self
-            .work_usage()?
-            .storage
-            .known_budget_shortfall_bytes
-            .is_some_and(|bytes| bytes > 0))
+        let over = || -> Result<bool> {
+            Ok(self
+                .work_usage()?
+                .storage
+                .known_budget_shortfall_bytes
+                .is_some_and(|bytes| bytes > 0))
+        };
+        // Storage charges the catalog WAL, whose committed frames a checkpoint
+        // reclaims without evicting a reuse cache.
+        Ok(over()? && (!self.truncate_catalog_wal()? || over()?))
     }
 
     pub fn eligibility(&self, id: &Id) -> Result<Eligibility> {

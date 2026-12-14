@@ -1027,7 +1027,8 @@ attachment rather than silently omitting an eligible large file.
 For bounded retention, replace `retention` with
 `{"mode":"bounded","target_bytes":1073741824}`. Only managed storage accepts it.
 While known storage exceeds the effective target (the smaller of `target_bytes`
-and the allocation's `storage_bytes`), collection waives `generation_grace_ms`
+and the allocation's `storage_bytes`) even after reclaiming catalog WAL frames,
+collection waives `generation_grace_ms`
 and `checkpoint_grace_ms` for a published generation or checkpoint that no
 reference, reservation, preparation owner or retain-all policy protects. Such an
 object is only a reuse cache. Traversal visits least recently used objects
@@ -1115,8 +1116,9 @@ A view operation (attachment, refresh or migration) asks for
 left after other reservations, or the allocation's remaining `storage_bytes`
 even after reclaiming catalog WAL frames, the view may instead reserve the
 smaller of the two. That room must cover twice the namespace's largest published
-generation plus its largest published checkpoint, and exceed every staging
-reservation that this process has already seen exhausted. Before any generation
+generation plus its largest published checkpoint, and exceed any staging that
+this process already exhausted on the same view for the same commit and input
+epoch; that evidence is cleared when the view publishes. Before any generation
 is published there is no estimate, so the view still needs its full share. An
 underestimate ends in retryable `reserved-staging-exhausted` pressure, the same
 class as the refusal it replaces.

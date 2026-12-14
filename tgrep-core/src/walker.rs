@@ -401,7 +401,7 @@ pub fn walk_dir_with_ignorecase(
         {
             // `err` already renders as `<path>: line N: ...`, so printing the
             // path again would repeat it.
-            eprintln!("tgrep: {err}");
+            crate::diagnostic!("tgrep: {err}");
         }
     }
     let walker = builder.build_parallel();
@@ -432,7 +432,7 @@ pub fn walk_dir_with_ignorecase(
             if let Some(err) = entry.error()
                 && !no_ignore_messages
             {
-                eprintln!("tgrep: {}", display_ignore_error(err, walk_root));
+                crate::diagnostic!("tgrep: {}", display_ignore_error(err, walk_root));
             }
 
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {

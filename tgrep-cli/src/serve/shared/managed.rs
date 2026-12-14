@@ -1,5 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
+// The daemon outlives the reader of its stderr: use `tgrep_core::diagnostic!`.
+#![deny(clippy::print_stderr)]
+
 use super::protocol_v2::{
     AUTH_MARKER, Authentication, MARKER, Registration, Request, VIEW_MARKER, ViewRegistration,
 };
@@ -515,20 +518,25 @@ impl Drop for Observer {
                 Ok(mut registry) => {
                     registry.remove(&self.view);
                 }
-                Err(_) => eprintln!("managed observer registry is poisoned; view {}", self.view),
+                Err(_) => tgrep_core::diagnostic!(
+                    "managed observer registry is poisoned; view {}",
+                    self.view
+                ),
             }
         }
         match self.monitor.lock() {
             Ok(mut monitor) => {
                 monitor.watcher = None;
             }
-            Err(_) => eprintln!("managed observer lock is poisoned; view {}", self.view),
+            Err(_) => {
+                tgrep_core::diagnostic!("managed observer lock is poisoned; view {}", self.view)
+            }
         }
         for (path, identity) in &self.files {
             if let Err(error) = managed::remove_control_file(path, identity)
                 && error.source_io_kind() != Some(std::io::ErrorKind::NotFound)
             {
-                eprintln!("managed registration cleanup {}: {error}", path.display());
+                tgrep_core::diagnostic!("managed registration cleanup {}: {error}", path.display());
             }
         }
     }
@@ -920,6 +928,13 @@ impl RetrySchedule {
 /// the base retry interval, because retiring a checkpoint can make its
 /// generations collectable only in a later sweep. Sweeping stops once a whole
 /// sweep changes nothing, and the retry schedule then backs off.
+///
+/// A continuation that retained a partially verified member also resumes at
+/// the base interval. Its proof lives only for the policy's cursor lifetime,
+/// so pacing it at a grown backoff would discard the proof before every pass
+/// and re-verify the same prefix forever. Retaining a proof is not progress:
+/// the backoff exponent is kept, so a traversal that finishes without
+/// reclaiming anything still backs off from where it was.
 fn collection_pass_completed(
     progress: CollectionProgress,
     now: Instant,
@@ -933,6 +948,9 @@ fn collection_pass_completed(
         || progress.logical_bytes_reclaimed != 0
         || progress.recovered_logical_bytes != 0;
     schedule.completed(now, *sweep_changed, progress.next.is_some());
+    if progress.verification_context_retained && progress.next.is_some() {
+        schedule.request();
+    }
     if progress.next.is_none() {
         *requested |= *sweep_changed;
         *sweep_changed = false;
@@ -1065,7 +1083,7 @@ impl QuerySource for ManagedQuery {
     }
     fn invalidate(&self, error: &anyhow::Error) -> Result<()> {
         self.slot.invalidate(&[], true)?;
-        eprintln!(
+        tgrep_core::diagnostic!(
             "managed candidate read closed view {}: {error:#}",
             self.slot.id()
         );
@@ -1301,10 +1319,10 @@ fn watch_event(
             WatchCounters::add(&counters.errors, 1);
             WatchCounters::add(&counters.full_invalidations, 1);
             WatchCounters::add(&counters.epoch_advances, 1);
-            eprintln!("managed watcher {}: {error}", slot.id());
+            tgrep_core::diagnostic!("managed watcher {}: {error}", slot.id());
             match watch_failure.lock() {
                 Ok(mut failure) => *failure = Some(format!("native watcher failed: {error}")),
-                Err(_) => eprintln!("managed watcher status lock is poisoned"),
+                Err(_) => tgrep_core::diagnostic!("managed watcher status lock is poisoned"),
             }
             slot.invalidate(&[], true).map(|_| ())
         }
@@ -1377,7 +1395,7 @@ fn sync_monitor(
                 event,
             );
             if let Err(error) = result {
-                eprintln!("managed watcher invalidation {}: {error}", slot.id());
+                tgrep_core::diagnostic!("managed watcher invalidation {}: {error}", slot.id());
             }
         });
         match watcher {
@@ -2564,7 +2582,7 @@ fn respond(mut stream: TcpStream, request: Option<&Request>, state: &State, resu
         Ok(())
     })();
     if let Err(error) = result {
-        eprintln!("managed response not delivered: {error:#}");
+        tgrep_core::diagnostic!("managed response not delivered: {error:#}");
     }
 }
 
@@ -2579,7 +2597,7 @@ impl Drop for DaemonRegistration {
             if let Err(error) = managed::remove_control_file(path, identity)
                 && error.source_io_kind() != Some(std::io::ErrorKind::NotFound)
             {
-                eprintln!(
+                tgrep_core::diagnostic!(
                     "managed daemon registration cleanup {}: {error}",
                     path.display()
                 );
@@ -2785,9 +2803,10 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
     };
     let sentinel_identity = managed::publish_private_control_file(&sentinel, &sentinel_value)?;
     registration_guard.files.push((sentinel, sentinel_identity));
-    eprintln!(
+    tgrep_core::diagnostic!(
         "shared-v2 listening on {} (namespace {})",
-        registration.port, registration.namespace
+        registration.port,
+        registration.namespace
     );
     // Cleared once the accept loop returns; the waker retries until then.
     let accepting = AtomicBool::new(true);
@@ -2809,7 +2828,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     };
                     let id = job.id().clone();
                     if let Err(error) = state.job(&id) {
-                        eprintln!("managed operation {id}: {error:#}");
+                        tgrep_core::diagnostic!("managed operation {id}: {error:#}");
                     }
                     // Leave the running set before the registry can admit the
                     // same operation again.
@@ -3050,7 +3069,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                                 if recovered_changes || recovery.is_some() { quiet = false; }
                                 if recovery.is_none() { recovered_changes = false; }
                                 for issue in progress.issues {
-                                    eprintln!("managed recovery {} {}: {}", issue.kind, issue.identity, issue.error);
+                                    tgrep_core::diagnostic!("managed recovery {} {}: {}", issue.kind, issue.identity, issue.error);
                                 }
                             }
                             Err(error) => {
@@ -3133,7 +3152,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                                 }
                                 None => {
                                     collection_schedule.completed(Instant::now(), false, false);
-                                    if let Some(error) = previous.error { eprintln!("managed collection failed: {error}"); }
+                                    if let Some(error) = previous.error { tgrep_core::diagnostic!("managed collection failed: {error}"); }
                                 }
                             },
                         }
@@ -3219,7 +3238,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                 }
                 let mut diagnostics = scheduler.scheduler_diagnostics.lock().expect("scheduler diagnostics");
                 if diagnostics.observe(started.elapsed(), tick.err().map(|error| format!("{error:#}"))) {
-                    eprintln!("managed scheduler: {}", diagnostics.last_error_detail.as_deref().expect("observed error"));
+                    tgrep_core::diagnostic!("managed scheduler: {}", diagnostics.last_error_detail.as_deref().expect("observed error"));
                 }
             }
         });
@@ -3240,7 +3259,9 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                             wake = Some(stream);
                         }
                         Err(error) if !reported => {
-                            eprintln!("managed daemon retrying listener wake: {error}");
+                            tgrep_core::diagnostic!(
+                                "managed daemon retrying listener wake: {error}"
+                            );
                             reported = true;
                         }
                         Err(_) => {}
@@ -3260,7 +3281,9 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                         .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(5))))
                         .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))));
                     if let Err(error) = configured {
-                        eprintln!("managed daemon dropped an unconfigurable connection: {error}");
+                        tgrep_core::diagnostic!(
+                            "managed daemon dropped an unconfigurable connection: {error}"
+                        );
                         continue;
                     }
                     let admission = state
@@ -4015,6 +4038,51 @@ mod scheduling_tests {
         );
         assert!(!requested, "a sweep that changes nothing stops sweeping");
         assert_eq!(schedule.delay(base), base * 2);
+    }
+
+    #[test]
+    fn retained_verification_continues_at_the_base_retry() {
+        let base = Duration::from_millis(100);
+        let now = Instant::now();
+        let mut schedule = RetrySchedule::default();
+        let (mut changed, mut requested) = (false, false);
+        for _ in 0..3 {
+            collection_pass_completed(
+                CollectionProgress::default(),
+                now,
+                &mut schedule,
+                &mut changed,
+                &mut requested,
+            );
+        }
+        assert_eq!(schedule.delay(base), base * 8);
+        let retained = CollectionProgress {
+            verification_context_retained: true,
+            next: Some(managed::CollectionCursor::default()),
+            ..CollectionProgress::default()
+        };
+        let next =
+            collection_pass_completed(retained, now, &mut schedule, &mut changed, &mut requested);
+        assert!(next.is_some() && !changed && !requested);
+        assert_eq!(
+            schedule.delay(base),
+            base,
+            "a retained proof expires after the cursor lifetime, so its continuation must not wait out the idle backoff"
+        );
+
+        collection_pass_completed(
+            CollectionProgress::default(),
+            now + base,
+            &mut schedule,
+            &mut changed,
+            &mut requested,
+        );
+        assert!(!changed && !requested);
+        assert_eq!(
+            schedule.delay(base),
+            base * 16,
+            "a verification that reclaims nothing keeps backing off from the exponent it started with"
+        );
     }
 
     #[test]

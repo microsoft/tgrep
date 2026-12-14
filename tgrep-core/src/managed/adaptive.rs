@@ -405,6 +405,8 @@ impl ViewManager {
             &operation.id,
             Some(&request.owner),
             request.allocation_version,
+            &slot,
+            &current.record.pin()?.commit,
         )?;
         let control = super::process::Control::work(&permit);
         let (commit, target) = namespace.generation_key_controlled(

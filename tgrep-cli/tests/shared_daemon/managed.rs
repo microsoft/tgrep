@@ -84,6 +84,34 @@ fn startup_deprecation_is_absent_for_managed_v2() {
     }
 }
 
+#[test]
+fn managed_daemon_serves_and_stops_after_its_stderr_reader_exits() {
+    let fixture = Fixture::new();
+    let path = fixture.storage.join("policy.json");
+    fs::write(&path, serde_json::to_vec(&policy()).unwrap()).unwrap();
+    let mut daemon = Daemon::start_with_closed_stderr(
+        &fixture.a,
+        &fixture.storage,
+        &["--shared-policy", path.to_str().unwrap(), "--no-watch"],
+    );
+    let (claim, guard) = owner(&daemon);
+    verified_attach(
+        &daemon,
+        &daemon.rpc("views.attach", attach_input(&fixture, &claim)),
+    );
+    search(&daemon, &fixture.a);
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"managed-client"}),
+    );
+    daemon.rpc("owners.release", json!({"claim":claim}));
+    drop(guard);
+    stop(&mut daemon);
+    assert!(daemon.child.wait().unwrap().success());
+    drop(daemon);
+    fixture.temp.close().unwrap();
+}
+
 fn owner(daemon: &Daemon) -> (OwnerClaim, OwnerGuard) {
     let prepared = daemon.rpc(
         "owners.prepare",

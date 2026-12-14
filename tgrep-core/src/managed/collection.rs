@@ -25,6 +25,7 @@ pub struct ReferenceCount {
 mod tests {
     use super::*;
     use crate::managed::faults::{Action, Point, Specification};
+    use crate::managed::policy::Retention;
     use crate::managed::{Token, WorkRequest};
     use std::io::Write;
 
@@ -61,19 +62,31 @@ mod tests {
         let namespace =
             Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
         namespace.activate().unwrap();
+        let (object, path) = payload(
+            &namespace,
+            "authentication-input",
+            bytes,
+            ObjectState::Retired,
+        );
+        (temp, namespace, object, path)
+    }
+
+    /// A sealed build stage holding `bytes`, left `Published` or `Retired`.
+    fn payload(
+        namespace: &Arc<Namespace>,
+        token: &str,
+        bytes: &[u8],
+        state: ObjectState,
+    ) -> (ObjectRecord, std::path::PathBuf) {
         let operation = namespace
-            .accept_system_operation(
-                Token::parse("authentication-input").unwrap(),
-                "build",
-                serde_json::json!({}),
-            )
+            .accept_system_operation(Token::parse(token).unwrap(), "build", serde_json::json!({}))
             .unwrap();
         let permit = namespace
             .reserve(
                 &operation.id,
                 None,
                 WorkRequest {
-                    allocation_version: 1,
+                    allocation_version: namespace.allocation().unwrap().version,
                     staging_bytes: 1024 * 1024,
                     private_bytes: 1024 * 1024,
                     slots: 1,
@@ -92,19 +105,27 @@ mod tests {
         .unwrap();
         writer.write_all(bytes).unwrap();
         writer.sync_all().unwrap();
-        drop((writer, pin, permit));
+        drop(writer);
+        let published = state == ObjectState::Published;
+        if published {
+            namespace.publish_object(&object.id, None, None).unwrap();
+        }
+        drop((pin, permit));
+        if state == ObjectState::Retired {
+            namespace
+                .transaction(|transaction| {
+                    let mut object = object_row(transaction, &object.id)?;
+                    object.state = ObjectState::Retired;
+                    save_object(transaction, &mut object)
+                })
+                .unwrap();
+        }
         namespace
-            .transaction(|transaction| {
-                let mut object = object_row(transaction, &object.id)?;
-                object.state = ObjectState::Retired;
-                save_object(transaction, &mut object)
-            })
-            .unwrap();
-        namespace
-            .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), published)
             .unwrap();
         let object = namespace.object(&object.id).unwrap();
-        (temp, namespace, object, path)
+        assert_eq!(object.state, state);
+        (object, path)
     }
 
     #[cfg(windows)]
@@ -363,23 +384,233 @@ mod tests {
     }
 
     #[test]
+    fn a_competing_traversal_skips_rather_than_discarding_a_retained_proof() {
+        let (_temp, namespace, retained, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        let (other, other_path) = payload(
+            &namespace,
+            "other-input",
+            &[b'b'; 4096],
+            ObjectState::Retired,
+        );
+        // The verdict must not depend on how long a loaded host takes between
+        // passes: the retained proof stays valid for the whole test.
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.work.cursor_lifetime_ms = 24 * 60 * 60 * 1000;
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let paused = request.cursor.clone().unwrap();
+        assert_eq!(paused.current.as_ref(), Some(&retained.id));
+        let competing = request_pass(
+            &namespace,
+            &CollectionRequest {
+                bounds: CollectionBounds::from_policy(
+                    &namespace.policy().unwrap().policy.collection,
+                ),
+                cursor: Some(CollectionCursor {
+                    current: Some(other.id.clone()),
+                    current_use: Some(namespace.object(&other.id).unwrap().use_sequence),
+                    ..paused
+                }),
+                ..request.clone()
+            },
+            "competing",
+        );
+        assert_eq!(competing.errors, 0, "{competing:?}");
+        assert_eq!(competing.verification_restarts, 0, "{competing:?}");
+        assert!(!competing.verification_context_retained);
+        assert_eq!(competing.skipped, 1);
+        assert_eq!(competing.details[0].object, other.id);
+        assert_eq!(competing.details[0].reasons, ["member-verifier-retained"]);
+        assert!(namespace.object(&other.id).unwrap().error.is_none());
+        assert!(other_path.exists());
+        assert_eq!(
+            namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"],
+            4096
+        );
+
+        let resumed = request_pass(&namespace, &request, "resume");
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(
+            namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"],
+            8192
+        );
+
+        let drained = sweep(&namespace, "drain");
+        assert_eq!(drained.errors, 0, "{drained:?}");
+        for id in [&retained.id, &other.id] {
+            assert_eq!(namespace.object(id).unwrap().state, ObjectState::Removed);
+        }
+    }
+
+    /// Keeps a retained proof valid for the whole test, so the verdict does not
+    /// depend on how long a loaded host takes between passes.
+    fn retain_proofs_for_a_day(namespace: &Namespace, retention: Option<Retention>) {
+        let mut policy = namespace.policy().unwrap();
+        policy.policy.work.cursor_lifetime_ms = 24 * 60 * 60 * 1000;
+        if let Some(retention) = retention {
+            policy.policy.retention = retention;
+        }
+        namespace
+            .update_policy(policy.version, policy.policy)
+            .unwrap();
+    }
+
+    fn verified_prefix_bytes(namespace: &Namespace) -> serde_json::Value {
+        namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"].clone()
+    }
+
+    #[test]
+    fn a_pass_that_cannot_reserve_work_keeps_the_retained_proof() {
+        let (_temp, namespace, _object, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let holder = namespace
+            .accept_system_operation(
+                Token::parse("slot-holder").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let slots = namespace
+            .reserve(
+                &holder.id,
+                None,
+                WorkRequest {
+                    allocation_version: request.allocation_version,
+                    staging_bytes: 4096,
+                    private_bytes: 4096,
+                    slots: namespace.policy().unwrap().policy.work.workers,
+                },
+            )
+            .unwrap();
+        let starved = namespace
+            .accept_system_operation(
+                Token::parse("starved").unwrap(),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+            .unwrap();
+        let error = namespace.collect_pass(&starved.id, &request).unwrap_err();
+        assert_eq!(error.reason_code, "work-slot-allocation", "{error:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+
+        drop(slots);
+        let resumed = request_pass(&namespace, &request, "resume");
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
+        let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let pin = super::super::lifetime::ObjectGuard::acquire(
+            &namespace.header().namespace,
+            &namespace.directory,
+            &namespace.guards,
+            &namespace.objects,
+            &object.id,
+            object.guard_identity.as_ref().unwrap(),
+        )
+        .unwrap();
+        let pinned = request_pass(&namespace, &request, "pinned");
+        assert_eq!(pinned.errors, 0, "{pinned:?}");
+        assert_eq!(pinned.skipped, 1, "{pinned:?}");
+        assert_eq!(pinned.details[0].reasons, ["object-readers-active"]);
+        assert!(pinned.verification_context_retained, "{pinned:?}");
+        assert_eq!(
+            pinned
+                .next
+                .as_ref()
+                .and_then(|cursor| cursor.current.as_ref()),
+            Some(&object.id)
+        );
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+
+        drop(pin);
+        let resumed = request_pass(
+            &namespace,
+            &CollectionRequest {
+                cursor: pinned.next,
+                ..request
+            },
+            "resume",
+        );
+        assert_eq!(resumed.errors, 0, "{resumed:?}");
+        assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_retained_proof_leaves_another_published_object_published() {
+        let (_temp, namespace, retained, _path) =
+            authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        let (other, other_path) = payload(
+            &namespace,
+            "published-input",
+            &[b'b'; 4096],
+            ObjectState::Published,
+        );
+        // Under a target this large a published build stage is still eligible.
+        retain_proofs_for_a_day(
+            &namespace,
+            Some(Retention::Bounded {
+                target_bytes: 1 << 40,
+            }),
+        );
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let paused = request.cursor.clone().unwrap();
+        assert_eq!(paused.current.as_ref(), Some(&retained.id));
+        let competing = request_pass(
+            &namespace,
+            &CollectionRequest {
+                bounds: CollectionBounds::from_policy(
+                    &namespace.policy().unwrap().policy.collection,
+                ),
+                cursor: Some(CollectionCursor {
+                    current: Some(other.id.clone()),
+                    current_use: Some(namespace.object(&other.id).unwrap().use_sequence),
+                    ..paused
+                }),
+                ..request
+            },
+            "competing",
+        );
+        assert_eq!(competing.errors, 0, "{competing:?}");
+        assert_eq!(competing.retired, 0, "{competing:?}");
+        assert_eq!(competing.details[0].object, other.id);
+        assert_eq!(competing.details[0].reasons, ["member-verifier-retained"]);
+        assert_eq!(
+            namespace.object(&other.id).unwrap().state,
+            ObjectState::Published
+        );
+        assert!(other_path.exists());
+        assert_eq!(verified_prefix_bytes(&namespace), 4096);
+    }
+
+    #[test]
     fn policy_and_allocation_versions_restart_cached_prefix_authentication() {
         for policy_change in [false, true] {
             let (_temp, namespace, _object, _path) =
                 authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
             cached_prefix(&namespace, "initial");
             let inspection = {
-                let mut active = namespace.active_verification().unwrap();
-                let file = active
+                let active = namespace.active_verification().unwrap();
+                active
                     .context
                     .as_ref()
                     .unwrap()
                     .native
                     .file
                     .try_clone()
-                    .unwrap();
-                active.keep = true;
-                file
+                    .unwrap()
             };
             if policy_change {
                 let policy = namespace.policy().unwrap();
@@ -402,7 +633,6 @@ mod tests {
         let mut active = namespace.active_verification().unwrap();
         let expires = &mut active.context.as_mut().unwrap().expires;
         *expires -= elapsed.min(expires.saturating_duration_since(Instant::now()));
-        active.keep = true;
     }
 
     #[test]
@@ -472,14 +702,13 @@ mod tests {
     fn idle_shutdown_discards_cached_proof_but_an_active_verifier_keeps_admission_open() {
         let (_temp, namespace, _object, path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         cached_prefix(&namespace, "initial");
-        let mut active = namespace.active_verification().unwrap();
+        let active = namespace.active_verification().unwrap();
         let busy = namespace
             .stop_if_idle(crate::managed::ExternalWork::default())
             .unwrap();
         assert!(!busy.stopping);
         assert!(busy.verification_active);
         assert!(!namespace.stop_is_committed().unwrap());
-        active.keep = true;
         drop(active);
         let idle = namespace
             .stop_if_idle(crate::managed::ExternalWork::default())
@@ -1633,7 +1862,10 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let mut policy = crate::managed::policy::fixture_policy();
-        policy.retention = crate::managed::policy::Retention::Bounded { target_bytes: 1 };
+        // Stay under target: an over-target namespace waives this grace.
+        policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
         policy.collection.generation_grace_ms = 1000;
         policy.collection.max_pages = 64;
         let mut namespace =
@@ -1713,6 +1945,239 @@ mod tests {
             namespace.object(&object.id).unwrap().state,
             ObjectState::Removed
         );
+    }
+
+    #[test]
+    fn over_target_storage_reclaims_the_least_recent_unreferenced_generation_before_its_grace() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
+        policy.collection.generation_grace_ms = 86_400_000;
+        policy.collection.max_pages = 64;
+        policy.collection.max_delete_bytes = 8 * MIB;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let generations = (0..2)
+            .map(|index| {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("generation-{index}")).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                let permit = namespace
+                    .reserve(
+                        &operation.id,
+                        None,
+                        WorkRequest {
+                            allocation_version: 1,
+                            staging_bytes: 8 * MIB,
+                            private_bytes: MIB,
+                            slots: 1,
+                        },
+                    )
+                    .unwrap();
+                let (object, pin) = namespace
+                    .create_object(ObjectKind::Generation, None, &permit)
+                    .unwrap();
+                let mut writer = crate::managed::work::ChargedWriter::new(
+                    Arc::clone(&pin),
+                    "payload.bin",
+                    Arc::clone(&permit),
+                )
+                .unwrap();
+                writer.write_all(&vec![b'g'; 4 * MIB as usize]).unwrap();
+                writer.sync_all().unwrap();
+                drop(writer);
+                namespace.publish_object(&object.id, None, None).unwrap();
+                drop((pin, permit));
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
+                    .unwrap();
+                object.id
+            })
+            .collect::<Vec<_>>();
+        let state = |id: &Id| namespace.object(id).unwrap().state;
+
+        let under = sweep(&namespace, "under-target");
+        assert_eq!(under.logical_bytes_reclaimed, 0, "{under:?}");
+        assert!(
+            generations
+                .iter()
+                .all(|id| state(id) == ObjectState::Published)
+        );
+
+        // Removing one generation restores the target, with headroom for
+        // catalog growth while the pass journals its deletion.
+        let known = namespace.work_usage().unwrap().storage.known_logical_bytes;
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = crate::managed::policy::Retention::Bounded {
+            target_bytes: known - 2 * MIB,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        let over = sweep(&namespace, "over-target");
+        assert_eq!(over.errors, 0, "{over:?}");
+        assert_eq!(state(&generations[0]), ObjectState::Removed, "{over:?}");
+        assert_eq!(state(&generations[1]), ObjectState::Published, "{over:?}");
+        assert_eq!(
+            namespace
+                .work_usage()
+                .unwrap()
+                .storage
+                .known_budget_shortfall_bytes,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn reclaimable_catalog_wal_does_not_waive_generation_grace() {
+        use crate::managed::faults::Stage;
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.retention = Retention::Bounded {
+            target_bytes: 1 << 40,
+        };
+        policy.collection.generation_grace_ms = 86_400_000;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("generation").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let permit = namespace
+            .reserve(
+                &operation.id,
+                None,
+                WorkRequest {
+                    allocation_version: 1,
+                    staging_bytes: 2 * MIB,
+                    private_bytes: MIB,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        let (generation, pin) = namespace
+            .create_object(ObjectKind::Generation, None, &permit)
+            .unwrap();
+        let mut writer = crate::managed::work::ChargedWriter::new(
+            Arc::clone(&pin),
+            "payload.bin",
+            Arc::clone(&permit),
+        )
+        .unwrap();
+        writer.write_all(&vec![b'g'; MIB as usize]).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        namespace
+            .publish_object(&generation.id, None, None)
+            .unwrap();
+        drop((pin, permit));
+        namespace
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), true)
+            .unwrap();
+        let shortfall = || {
+            namespace
+                .work_usage()
+                .unwrap()
+                .storage
+                .known_budget_shortfall_bytes
+                .unwrap()
+        };
+
+        namespace.truncate_catalog_wal().unwrap();
+        let known = namespace.work_usage().unwrap().storage.known_logical_bytes;
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = Retention::Bounded {
+            target_bytes: known + 128 * 1024,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        namespace.truncate_catalog_wal().unwrap();
+        assert_eq!(shortfall(), 0);
+        // Committed catalog writes alone take known storage over the target.
+        let grow_wal = || {
+            for _ in 0..1000 {
+                if shortfall() > 0 {
+                    break;
+                }
+                let allocation = namespace.allocation().unwrap();
+                namespace
+                    .update_allocation(allocation.version, allocation)
+                    .unwrap();
+            }
+            assert!(shortfall() > 0);
+        };
+        grow_wal();
+
+        let eligibility = namespace.eligibility(&generation.id).unwrap();
+        assert!(!eligibility.eligible, "{eligibility:?}");
+        assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
+        assert_eq!(shortfall(), 0);
+
+        // Another view truncates the WAL while collection measures storage, so
+        // the shortfall collection observed earlier no longer holds.
+        grow_wal();
+        let fault = namespace
+            .install_test_fault(Specification {
+                point: Point::CollectionWalObserved,
+                operation: None,
+                skip_hits: 0,
+                action: Action::Pause { timeout_ms: 10_000 },
+            })
+            .unwrap();
+        let (eligibility, reached) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| namespace.eligibility(&generation.id));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let reached = loop {
+                if namespace.test_fault_status().unwrap().unwrap().stage == Stage::Waiting {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert!(namespace.truncate_catalog_wal().unwrap());
+            namespace.release_test_fault(&fault.ticket).unwrap();
+            (worker.join().unwrap().unwrap(), reached)
+        });
+        assert!(reached, "the storage measurement did not pause");
+        assert!(!eligibility.eligible, "{eligibility:?}");
+        assert_eq!(eligibility.reasons, ["minimum-idle-age"]);
+        assert_eq!(shortfall(), 0);
+
+        // Once objects alone exceed the target, a checkpoint cannot avoid
+        // eviction, so the waiver keeps the WAL rather than rewriting it.
+        let wal = || {
+            std::fs::metadata(namespace.path().join("catalog.sqlite-wal"))
+                .unwrap()
+                .len()
+        };
+        let mut current = namespace.policy().unwrap();
+        current.policy.retention = Retention::Bounded {
+            target_bytes: MIB / 2,
+        };
+        namespace
+            .update_policy(current.version, current.policy)
+            .unwrap();
+        let retained = wal();
+        assert!(retained > 0 && shortfall() > retained);
+        let eligibility = namespace.eligibility(&generation.id).unwrap();
+        assert!(eligibility.eligible, "{eligibility:?}");
+        assert_eq!(wal(), retained);
     }
 
     #[test]
@@ -2316,6 +2781,15 @@ impl Namespace {
         } else {
             0
         };
+        // An unprotected generation or checkpoint is only a reuse cache. Once
+        // known storage exceeds the effective target, holding it for the idle
+        // grace keeps the namespace over target, so the least-recently-used
+        // traversal may reclaim it until the target is met again.
+        let grace = if grace != 0 && self.over_storage_target()? {
+            0
+        } else {
+            grace
+        };
         let previous: Option<IdleEvidence> = object
             .idle_evidence
             .clone()
@@ -2348,6 +2822,30 @@ impl Namespace {
             result.eligible = true;
         }
         Ok(result)
+    }
+
+    fn over_storage_target(&self) -> Result<bool> {
+        let shortfall = || -> Result<u64> {
+            Ok(self
+                .work_usage()?
+                .storage
+                .known_budget_shortfall_bytes
+                .unwrap_or(0))
+        };
+        // Storage charges the catalog WAL, whose committed frames a checkpoint
+        // reclaims without evicting a reuse cache. Per-object progress writes
+        // refill it, so checkpoint only when the WAL could cover the shortfall.
+        // The WAL is measured first, and any checkpoint attempt is followed by
+        // a remeasurement, so a waiver always rests on the latest shortfall,
+        // including after another view truncated the WAL.
+        let wal = super::catalog_io::file_bytes(&self.directory, "catalog.sqlite-wal")?;
+        self.fault(super::faults::Point::CollectionWalObserved, None)?;
+        let bytes = shortfall()?;
+        if bytes == 0 || bytes > wal {
+            return Ok(bytes > 0);
+        }
+        self.truncate_catalog_wal()?;
+        Ok(shortfall()? > 0)
     }
 
     pub fn eligibility(&self, id: &Id) -> Result<Eligibility> {
@@ -2636,6 +3134,13 @@ impl Namespace {
             );
             match result {
                 Ok(true) => {
+                    if verification
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.object() == &id)
+                    {
+                        verification.context.take();
+                    }
                     cursor.current = None;
                     cursor.after_use = cursor
                         .current_use
@@ -2645,7 +3150,14 @@ impl Namespace {
                 }
                 Ok(false) => break,
                 Err(error) => {
-                    if verification.context.take().is_some() {
+                    // Another traversal may own a retained proof for a different
+                    // object; only this object's context is invalidated here.
+                    if verification
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.object() == &id)
+                    {
+                        verification.context.take();
                         progress.verification_restarts += 1;
                     }
                     if error.category == ErrorCategory::Cancelled {
@@ -2662,12 +3174,20 @@ impl Namespace {
                     let deferred = error.category == ErrorCategory::Busy
                         && error.retryable
                         && error.reason_code == "control-verifier-active";
-                    progress.errors += u32::from(!deferred);
+                    // Another traversal's unexpired proof is skipped like an
+                    // object with active readers; that traversal finishes it.
+                    let retained_elsewhere = error.category == ErrorCategory::Busy
+                        && error.reason_code == "member-verifier-retained";
+                    progress.errors += u32::from(!deferred && !retained_elsewhere);
                     if progress.details.len() < policy.policy.work.page_objects as usize {
                         progress.details.push(CollectionSkip {
                             object: id.clone(),
                             reasons: vec![error.reason_code.clone()],
-                            error: Some(serde_json::to_value(&error)?),
+                            error: if retained_elsewhere {
+                                None
+                            } else {
+                                Some(serde_json::to_value(&error)?)
+                            },
                         });
                     } else {
                         progress.omitted_skip_details += 1;
@@ -2675,15 +3195,17 @@ impl Namespace {
                     if deferred {
                         break;
                     }
-                    self.collection_transaction(
-                        operation,
-                        &mut progress,
-                        |transaction, _progress| {
-                            let mut object = object_row(transaction, &id)?;
-                            object.error = Some(serde_json::to_value(&error)?);
-                            save_object(transaction, &mut object)
-                        },
-                    )?;
+                    if !retained_elsewhere {
+                        self.collection_transaction(
+                            operation,
+                            &mut progress,
+                            |transaction, _progress| {
+                                let mut object = object_row(transaction, &id)?;
+                                object.error = Some(serde_json::to_value(&error)?);
+                                save_object(transaction, &mut object)
+                            },
+                        )?;
+                    }
                     cursor.current = None;
                     cursor.after_use = cursor
                         .current_use
@@ -2693,6 +3215,13 @@ impl Namespace {
                 }
             }
         }
+        // The single verification slot may hold another traversal's proof;
+        // report and discard only the context this traversal will resume.
+        let owned = !complete
+            && verification
+                .context
+                .as_ref()
+                .is_some_and(|context| cursor.current.as_ref() == Some(context.object()));
         progress.next = if complete { None } else { Some(cursor) };
         progress.elapsed_nanos = Some(
             u64::try_from(start.elapsed().as_nanos())
@@ -2700,19 +3229,18 @@ impl Namespace {
         );
         progress.elapsed_budget_exceeded =
             Some(start.elapsed() > Duration::from_millis(request.bounds.max_duration_ms));
-        if progress.cancelled {
+        if progress.cancelled && owned {
             verification.context.take();
         }
-        progress.verification_context_retained = verification.context.is_some();
+        progress.verification_context_retained = owned && !progress.cancelled;
         self.fault(
             super::faults::Point::CollectionBeforeComplete,
             Some(operation),
         )?;
         self.save_collection_progress(operation, &mut progress, true)?;
-        if progress.cancelled {
+        if progress.cancelled && owned {
             verification.context.take();
         }
-        verification.keep = !progress.cancelled;
         Ok(progress)
     }
 
@@ -2745,7 +3273,14 @@ impl Namespace {
                 } else {
                     pass.progress.omitted_skip_details += 1;
                 }
-                return Ok(true);
+                // A reader's pin outlives a page (an inventory cursor holds it
+                // until the cursor expires). Pause on this object's own proof
+                // so the next pass resumes it; once the proof expires the
+                // object is skipped like any other.
+                return Ok(!pass
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.current_for(id, pass.request)));
             }
             Err(error) => return Err(error),
         };
@@ -2763,6 +3298,16 @@ impl Namespace {
                 pass.progress.omitted_skip_details += 1;
             }
             return Ok(true);
+        }
+        // The single verification slot cannot verify this object's members
+        // while it keeps another traversal's proof, so leave the object
+        // untouched rather than withdrawing it without deleting anything.
+        if pass
+            .context
+            .as_ref()
+            .is_some_and(|context| context.retained_for_other(id, pass.request))
+        {
+            return Err(Error::busy("member-verifier-retained"));
         }
         let directory = checked_directory(self, &object)?;
         if !matches!(

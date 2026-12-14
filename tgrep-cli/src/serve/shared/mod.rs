@@ -104,7 +104,7 @@ impl AcceptRetry {
         if self.consecutive >= Self::LIMIT {
             return Err(error);
         }
-        eprintln!("shared daemon accept failed; retrying: {error}");
+        tgrep_core::diagnostic!("shared daemon accept failed; retrying: {error}");
         std::thread::sleep(self.backoff);
         Ok(())
     }

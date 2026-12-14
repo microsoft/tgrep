@@ -361,7 +361,7 @@ impl ExternalSorter {
         self.arena = Vec::new();
 
         let segments = self.segments.len();
-        eprintln!("Merging {segments} spill segment(s) into the index...");
+        crate::diagnostic!("Merging {segments} spill segment(s) into the index...");
         let source = self
             .spill
             .as_ref()

@@ -222,16 +222,20 @@ impl Drop for Pass<'_> {
                 "no complete in-process observation was produced",
             );
             if let Err(error) = self.finish(Some(&error), false, 0, 0, 0) {
-                eprintln!("managed maintenance observations unavailable: {error}");
+                crate::diagnostic!("managed maintenance observations unavailable: {error}");
             } else {
                 match self.observations.lock() {
                     Ok(mut observations) => {
                         if let Err(error) = add(&mut observations.pass(self.kind).interrupted, 1) {
-                            eprintln!("managed interrupted-pass observation unavailable: {error}");
+                            crate::diagnostic!(
+                                "managed interrupted-pass observation unavailable: {error}"
+                            );
                         }
                     }
                     Err(error) => {
-                        eprintln!("managed interrupted-pass observation unavailable: {error}")
+                        crate::diagnostic!(
+                            "managed interrupted-pass observation unavailable: {error}"
+                        )
                     }
                 }
             }

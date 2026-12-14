@@ -368,7 +368,7 @@ impl PostingSink {
                 let (trigram_count, segments) = sorter
                     .write_postings(index_dir)
                     .map_err(build_output_error)?;
-                eprintln!(
+                crate::diagnostic!(
                     "Writing index ({} trigrams, {} files, {} spill segment(s))...",
                     trigram_count,
                     files.len(),
@@ -955,9 +955,9 @@ fn build_index_impl(
     }
     let mut exclude_paths = opts.exclude_paths.clone();
     exclude_paths.push(storage_path);
-    eprintln!("Walking {}...", root.display());
+    crate::diagnostic!("Walking {}...", root.display());
     if let Some(hint) = gitignore_gate_hint(&root, opts) {
-        eprintln!("{hint}");
+        crate::diagnostic!("{hint}");
     }
     let mut walk = walker::walk_dir_with_ignorecase(
         &root,
@@ -977,12 +977,12 @@ fn build_index_impl(
     );
     let unrepresentable = walk.retain_index_keys(&root);
     if unrepresentable > 0 {
-        eprintln!(
+        crate::diagnostic!(
             "tgrep: {unrepresentable} files have names an index cannot represent \
              (not UTF-8, or containing '\\' outside Windows); use --no-index to search them"
         );
     }
-    eprintln!(
+    crate::diagnostic!(
         "Found {} text files ({} binary skipped, {} too large, {} errors)",
         walk.files.len(),
         walk.skipped_binary,
@@ -1054,7 +1054,7 @@ fn build_index_impl(
     // Read files and extract trigrams with masks in bounded parallel batches.
     // Binary content check is done here (not in walker) to avoid an extra
     // 8KB read per file — we're already reading the full file anyway.
-    eprintln!("Extracting trigrams...");
+    crate::diagnostic!("Extracting trigrams...");
     let binary_skipped = std::sync::atomic::AtomicUsize::new(0);
     let read_errors = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1159,7 +1159,7 @@ fn build_index_impl(
 
     let extra_binary = binary_skipped.into_inner();
     if extra_binary > 0 {
-        eprintln!(
+        crate::diagnostic!(
             "Skipped {} additional binary files (detected by content)",
             extra_binary
         );
@@ -1173,7 +1173,7 @@ fn build_index_impl(
     // A later stat must never make an unreadable or raced read look current.
     let raced_too_large = raced_too_large.into_inner().unwrap();
     if !raced_too_large.is_empty() {
-        eprintln!(
+        crate::diagnostic!(
             "Skipped {} files that grew past max-file-size during extraction",
             raced_too_large.len()
         );
@@ -1229,7 +1229,7 @@ fn build_index_impl(
     meta.visibility = walk.visibility;
     meta.save(&index_dir).map_err(build_output_error)?;
 
-    eprintln!("Index built successfully at {}", index_dir.display());
+    crate::diagnostic!("Index built successfully at {}", index_dir.display());
     Ok(BuildOutcome {
         num_files: file_id_map.len(),
         versions: evidence.versions,
@@ -1339,7 +1339,7 @@ pub fn build_index_for_files(
                     .ok()
                     .and_then(walker::index_key)
                 else {
-                    eprintln!(
+                    crate::diagnostic!(
                         "tgrep: skipping {}: name cannot be represented in an index",
                         path.display()
                     );
@@ -1348,13 +1348,13 @@ pub fn build_index_for_files(
                 let data = match read_for_index(path, size, &owned_budget, None) {
                     Ok(data) => data,
                     Err(error) => {
-                        eprintln!("tgrep: skipping {}: {error}", path.display());
+                        crate::diagnostic!("tgrep: skipping {}: {error}", path.display());
                         return Some(Err(path.clone()));
                     }
                 };
                 let extracted = extract_indexed_file(rel, &data);
                 if extracted.version.is_none() {
-                    eprintln!(
+                    crate::diagnostic!(
                         "tgrep: skipping {}: file changed during extraction or precise metadata is unavailable",
                         path.display()
                     );
@@ -2104,7 +2104,7 @@ fn write_index_v2_from_postings(
             .then_with(|| a.entry.file_id.cmp(&b.entry.file_id))
     });
     let trigram_count = count_sorted_trigrams(postings);
-    eprintln!(
+    crate::diagnostic!(
         "Writing index ({} trigrams, {} files)...",
         trigram_count,
         file_id_map.len()

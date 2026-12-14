@@ -326,7 +326,7 @@ impl Drop for RetainedMemory {
         let mut state = match self.account.lock() {
             Ok(state) => state,
             Err(error) => {
-                eprintln!(
+                crate::diagnostic!(
                     "managed memory accounting remains conservative after release failure: {error}"
                 );
                 return;

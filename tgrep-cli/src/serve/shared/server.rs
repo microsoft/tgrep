@@ -1389,7 +1389,11 @@ fn query_pool() -> Option<&'static rayon::ThreadPool> {
             .thread_name(|index| format!("tgrep-search-{index}"))
             .build()
             .inspect_err(|error| {
-                eprintln!("warning: shared queries use the global thread pool: {error}");
+                // Managed searches share this pool, and the managed daemon
+                // can outlive the reader of its stderr.
+                tgrep_core::diagnostic!(
+                    "warning: shared queries use the global thread pool: {error}"
+                );
             })
             .ok()
     })

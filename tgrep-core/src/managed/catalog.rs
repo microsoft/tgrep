@@ -926,6 +926,17 @@ impl Namespace {
         self.pin_inner(id, false)
     }
 
+    pub(crate) fn retire_preparing(&self, id: &Id) -> Result<()> {
+        self.transaction(|transaction| {
+            let mut object = object_row(transaction, id)?;
+            if object.state == ObjectState::Preparing {
+                object.state = ObjectState::Retired;
+                save_object(transaction, &mut object)?;
+            }
+            Ok(())
+        })
+    }
+
     fn pin_inner(&self, id: &Id, preparing: bool) -> Result<Arc<ObjectGuard>> {
         let (object, pin) = self.read(|connection| {
             super::work::ensure_admission(connection)?;

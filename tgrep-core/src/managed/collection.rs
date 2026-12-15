@@ -218,6 +218,94 @@ mod tests {
         (request, restarts)
     }
 
+    /// Each verification page bounds its native evidence checks, not its
+    /// throughput: a member larger than one page verifies in full pages, and
+    /// only the last page of a pass may stop short (deadline, byte allowance or
+    /// member end).
+    #[test]
+    fn large_members_verify_in_multi_mib_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.collection.max_delete_bytes = 32 * 1024 * 1024;
+        policy.collection.chunk_bytes = 32 * 1024 * 1024;
+        policy.collection.max_pages = 256;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let bytes: Vec<u8> = (0..9 * 1024 * 1024 + 123_u32)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("large-member").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let permit = namespace
+            .reserve(
+                &operation.id,
+                None,
+                WorkRequest {
+                    allocation_version: namespace.allocation().unwrap().version,
+                    staging_bytes: bytes.len() as u64 + 1024 * 1024,
+                    private_bytes: 1024 * 1024,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        let (object, pin) = namespace
+            .create_object(ObjectKind::BuildStage, None, &permit)
+            .unwrap();
+        let mut writer = crate::managed::work::ChargedWriter::new(
+            Arc::clone(&pin),
+            "payload.bin",
+            Arc::clone(&permit),
+        )
+        .unwrap();
+        writer.write_all(&bytes).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        drop((pin, permit));
+        namespace.retire_preparing(&object.id).unwrap();
+        namespace
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        let members: u32 = namespace
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM members WHERE object_id=?1",
+                    [object.id.as_str()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let policy = namespace.policy().unwrap();
+        let mut request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+        };
+        let (mut passes, mut pages, mut verified) = (0_u32, 0_u32, 0_u64);
+        while namespace.object(&object.id).unwrap().state != ObjectState::Removed {
+            assert!(passes < 64, "collection did not finish the member");
+            let progress = request_pass(&namespace, &request, &format!("large-{passes}"));
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            passes += 1;
+            pages += progress.verification_pages;
+            verified += progress.verification_bytes;
+            request.cursor = progress.next;
+        }
+        assert!(verified >= bytes.len() as u64, "{verified}");
+        // Every pass may end each member it touches with one partial page.
+        let full_pages = u32::try_from(verified / (4 * 1024 * 1024)).unwrap();
+        assert!(
+            pages <= full_pages + passes * members,
+            "{pages} pages over {passes} passes and {members} members"
+        );
+    }
+
     #[test]
     fn timestamp_drift_is_not_authority_and_original_payload_still_collects() {
         let (_temp, namespace, object, path) = authenticated_fixture(&[b'a'; 8193]);

@@ -143,8 +143,15 @@ impl SpillDir {
 
 impl Drop for SpillDir {
     fn drop(&mut self) {
-        if self.managed.is_none() {
-            let _ = std::fs::remove_dir_all(&self.path);
+        match &self.managed {
+            // Best effort: collection still reclaims a preparing stage once
+            // its operation ends.
+            Some(managed) => {
+                let _ = managed.retire_spill();
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
         }
     }
 }

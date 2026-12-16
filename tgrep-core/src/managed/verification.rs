@@ -20,7 +20,7 @@ const PROOF_BLOCKS: usize = 256;
 /// Content bytes verified between native evidence checks. Every page still
 /// begins and ends with a full native and catalog check; pages only amortize
 /// those checks (each reopens the member by name) over more sequential reads.
-const PAGE_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const PAGE_BYTES: u64 = 4 * 1024 * 1024;
 const PAGE_BLOCKS: u64 = PAGE_BYTES / BLOCK_BYTES as u64;
 pub(super) const MEMORY_BYTES: u64 = super::authentication_native::SETUP_MEMORY
     + super::storage::SECURITY_BYTES as u64

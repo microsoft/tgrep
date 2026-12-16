@@ -3217,6 +3217,16 @@ fn controlled_external_sort_spills_and_preserves_shared_blob_postings() {
             .unwrap()
             .objects
             .iter()
+            .filter(|object| object.kind == tgrep_core::managed::ObjectKind::BuildStage)
+            .all(|object| object.state == tgrep_core::managed::ObjectState::Retired)
+    );
+    assert!(
+        fixture
+            .namespace
+            .page(None)
+            .unwrap()
+            .objects
+            .iter()
             .any(|object| object.kind == tgrep_core::managed::ObjectKind::BuildStage)
     );
     let masks = tgrep_core::live::LiveIndex::compute_trigram_masks(&bytes);

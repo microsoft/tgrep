@@ -330,7 +330,12 @@ readers (bounded by available/namespace workers and the private reservation),
 with the next batch prefetched while file IDs are assigned and pushed to the
 existing spill sorter in the serial order, so output stays deterministic; private
 pressure falls back to one blob at a time. The build then publishes a complete
-streamed index. Memory includes at most two batches of extracted masks,
+streamed index. In a managed namespace the sorter spills into its own build
+stage, which is retired as soon as the sorter is dropped, whether the build
+publishes, fails or is cancelled, rather than staying charged as a preparing
+object after the build ends; collection then reclaims the spilled runs once no
+reader or producer reservation protects them.
+Memory includes at most two batches of extracted masks,
 O(tracked paths) metadata and the bounded sorter arena, not all postings.
 Without a predecessor the first build extracts the full committed corpus.
 `BuildStats` counts actual blob reads/bytes, extraction calls, reused indexed
@@ -1825,9 +1830,13 @@ no rows do not invalidate workers' cached operation control.
 
 Reclamation throughput follows these bounds, not free space. Before a member's
 first destructive step, a pass reads its current content in verification pages
-of at most 64 KiB and checks it against every producer proof row, as described
-below. Each verification page and each deletion step counts against
-`max_pages`, and verified bytes count against `max_delete_bytes`. The
+of at most 4 MiB, never more than the pass's remaining `max_delete_bytes`, and
+checks it against every producer proof row, as described below. Every page
+begins and ends with native evidence and catalog checks; larger pages amortize
+those checks, which reopen the member by name and can each take milliseconds
+under an endpoint scanner, over sequential reads. Each verification page and
+each deletion step counts against `max_pages`, and verified bytes count
+against `max_delete_bytes`. The
 verification context survives between passes until it has been idle for
 `cursor_lifetime_ms` or the policy or allocation version changes, so a pass
 that ends mid-verification reclaims nothing and the next pass resumes it.
@@ -1836,11 +1845,14 @@ the retained proof: deleting a member can take longer than `cursor_lifetime_ms`
 in total without rereading its prefix. Each deletion step then costs two
 FULL-sync catalog commits and a file sync, whatever its length.
 `chunk_bytes` does not widen the crash window, because
-every step first journals its exact block-aligned target length. To drain large
-stages sooner, raise `chunk_bytes` up to `max_delete_bytes`, raise
-`max_duration_ms` (for example to 1000) together with `max_pages` (for example
-to 256), keep `retry_ms` near 1000, and keep `cursor_lifetime_ms` above the
-longest interval between passes. A longer pass holds its work slot longer.
+every step first journals its exact block-aligned target length. Because a
+continuation pass starts at most once per `retry_ms`, a namespace verifies and
+reclaims at most about `max_delete_bytes` per `retry_ms`: the 16 MiB example
+above drains a multi-GiB stage over minutes. To drain large stages sooner,
+raise `max_delete_bytes` (for example to 256 MiB) together with `chunk_bytes`,
+raise `max_duration_ms` (for example to 1000) together with `max_pages` (for
+example to 256), keep `retry_ms` near 1000, and keep `cursor_lifetime_ms` above
+the longest interval between passes. A longer pass holds its work slot longer.
 macOS discards the proof after every truncation and re-verifies the retained
 content, so small chunks cost the most there.
 

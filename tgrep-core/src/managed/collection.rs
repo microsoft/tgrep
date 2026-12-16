@@ -87,7 +87,7 @@ mod tests {
                 None,
                 WorkRequest {
                     allocation_version: namespace.allocation().unwrap().version,
-                    staging_bytes: 1024 * 1024,
+                    staging_bytes: 1024 * 1024 + bytes.len() as u64,
                     private_bytes: 1024 * 1024,
                     slots: 1,
                 },
@@ -216,6 +216,94 @@ mod tests {
             4096
         );
         (request, restarts)
+    }
+
+    /// Each verification page bounds its native evidence checks, not its
+    /// throughput: a member larger than one page verifies in full pages, and
+    /// only the last page of a pass may stop short (deadline, byte allowance or
+    /// member end).
+    #[test]
+    fn large_members_verify_in_multi_mib_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.collection.max_delete_bytes = 32 * 1024 * 1024;
+        policy.collection.chunk_bytes = 32 * 1024 * 1024;
+        policy.collection.max_pages = 256;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let bytes: Vec<u8> = (0..9 * 1024 * 1024 + 123_u32)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("large-member").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let permit = namespace
+            .reserve(
+                &operation.id,
+                None,
+                WorkRequest {
+                    allocation_version: namespace.allocation().unwrap().version,
+                    staging_bytes: bytes.len() as u64 + 1024 * 1024,
+                    private_bytes: 1024 * 1024,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        let (object, pin) = namespace
+            .create_object(ObjectKind::BuildStage, None, &permit)
+            .unwrap();
+        let mut writer = crate::managed::work::ChargedWriter::new(
+            Arc::clone(&pin),
+            "payload.bin",
+            Arc::clone(&permit),
+        )
+        .unwrap();
+        writer.write_all(&bytes).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        drop((pin, permit));
+        namespace.retire_preparing(&object.id).unwrap();
+        namespace
+            .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        let members: u32 = namespace
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM members WHERE object_id=?1",
+                    [object.id.as_str()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let policy = namespace.policy().unwrap();
+        let mut request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+        };
+        let (mut passes, mut pages, mut verified) = (0_u32, 0_u32, 0_u64);
+        while namespace.object(&object.id).unwrap().state != ObjectState::Removed {
+            assert!(passes < 64, "collection did not finish the member");
+            let progress = request_pass(&namespace, &request, &format!("large-{passes}"));
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            passes += 1;
+            pages += progress.verification_pages;
+            verified += progress.verification_bytes;
+            request.cursor = progress.next;
+        }
+        assert!(verified >= bytes.len() as u64, "{verified}");
+        // Every pass may end each member it touches with one partial page.
+        let full_pages = u32::try_from(verified / (4 * 1024 * 1024)).unwrap();
+        assert!(
+            pages <= full_pages + passes * members,
+            "{pages} pages over {passes} passes and {members} members"
+        );
     }
 
     #[test]
@@ -1563,8 +1651,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn publication_authenticates_empty_and_multi_page_members_without_reopening_producers() {
-        for length in [0, 35 * super::super::authentication::BLOCK_BYTES + 3] {
-            let original = vec![b'a'; length];
+        use std::io::{Seek, SeekFrom};
+        let block = super::super::authentication::BLOCK_BYTES;
+        let page = super::super::verification::PAGE_BYTES as usize;
+        // The last length spans three verification pages and nine proof
+        // fetches; distinct bytes make any lost or repeated read a mismatch.
+        for length in [0, 35 * block + 3, 2 * page + 5 * block + 3] {
+            let original: Vec<u8> = (0..length as u32)
+                .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
             let (_temp, namespace, object, path) = authenticated_fixture(&original);
             let sealed = fixture_member(&namespace, &object.id);
             let recorded = namespace.record_file(&object.id, "payload.bin").unwrap();
@@ -1589,6 +1684,39 @@ mod tests {
                 assert_eq!(error.reason_code, "producer-member-modified");
             }
             assert_eq!(fixture_member(&namespace, &object.id), recorded);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            drop(file);
+            if length <= page {
+                continue;
+            }
+            // Same identity, length and ownership: only the content hash of a
+            // later page can reject these in-place edits.
+            for offset in [page + page / 4 + 17, length - 1] {
+                let write = |byte: u8| {
+                    let mut writer = File::options().write(true).open(&path).unwrap();
+                    writer.seek(SeekFrom::Start(offset as u64)).unwrap();
+                    writer.write_all(&[byte]).unwrap();
+                };
+                let before = fixture_member(&namespace, &object.id);
+                write(!original[offset]);
+                let error = namespace
+                    .record_file(&object.id, "payload.bin")
+                    .unwrap_err();
+                assert_eq!(error.reason_code, "member-modified", "{offset}: {error}");
+                assert_eq!(
+                    error.detail, "current payload differs from producer-intended content",
+                    "{offset}"
+                );
+                assert_eq!(fixture_member(&namespace, &object.id), before);
+                write(original[offset]);
+                assert_eq!(
+                    namespace
+                        .record_file(&object.id, "payload.bin")
+                        .unwrap()
+                        .seal,
+                    sealed.seal
+                );
+            }
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
     }

@@ -150,6 +150,15 @@ impl Output {
             }
         }
     }
+    /// Withdraws a finished spill stage. Its segments are never read again,
+    /// so it need not stay preparing (and protect its operation receipt) until
+    /// collection reaches it; the producing reservation still defers removal.
+    pub(crate) fn retire_spill(&self) -> Result<()> {
+        if let Self::Managed { pin, permit } = self {
+            permit.namespace.retire_preparing(&pin.id)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum OutputFile {

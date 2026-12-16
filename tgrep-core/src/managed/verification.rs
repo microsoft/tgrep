@@ -15,10 +15,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-const PAGE_BLOCKS: usize = IO_BYTES / BLOCK_BYTES;
+/// Producer proof rows fetched per catalog read.
+const PROOF_BLOCKS: usize = 256;
+/// Content bytes verified between native evidence checks. Every page still
+/// begins and ends with a full native and catalog check; pages only amortize
+/// those checks (each reopens the member by name) over more sequential reads.
+pub(super) const PAGE_BYTES: u64 = 4 * 1024 * 1024;
+const PAGE_BLOCKS: u64 = PAGE_BYTES / BLOCK_BYTES as u64;
 pub(super) const MEMORY_BYTES: u64 = super::authentication_native::SETUP_MEMORY
     + super::storage::SECURITY_BYTES as u64
-    + BLOCK_BYTES as u64
+    + IO_BYTES as u64
+    + (PROOF_BLOCKS * std::mem::size_of::<Block>()) as u64
     + 16 * 1024;
 
 /// Exclusive use of the single verification slot. The slot may hold another
@@ -74,7 +81,7 @@ pub(super) struct Verification {
     partial_hash: blake3::Hasher,
     manifest: blake3::Hasher,
     pending: VecDeque<Block>,
-    buffer: Box<[u8; BLOCK_BYTES]>,
+    buffer: Box<[u8]>,
     complete: bool,
     _memory: super::memory::RetainedMemory,
 }
@@ -118,7 +125,7 @@ fn proof_page(
     name: &str,
     next_block: u64,
 ) -> Result<VecDeque<Block>> {
-    let mut pending = VecDeque::with_capacity(PAGE_BLOCKS);
+    let mut pending = VecDeque::with_capacity(PROOF_BLOCKS);
     namespace.read(|connection| {
         let mut statement = connection.prepare(
             "SELECT block_index,length,substr(digest,1,33) FROM member_seals
@@ -128,7 +135,7 @@ fn proof_page(
             object.as_str(),
             name,
             super::catalog::sql_integer(next_block)?,
-            PAGE_BLOCKS as u32
+            PROOF_BLOCKS as u32
         ])?;
         while let Some(row) = rows.next()? {
             let digest: Vec<u8> = row.get(2)?;
@@ -214,15 +221,33 @@ pub(super) fn authenticate_complete_member(
         )
     };
     check_work()?;
-    let mut native = NativeFile::open(directory, &member.name)?;
+    let native = NativeFile::open(directory, &member.name)?;
     check(&native)?;
     let mut next_block = 0_u64;
     let mut manifest = manifest_hasher();
     let mut buffer = [0_u8; BLOCK_BYTES];
+    let mut pending = VecDeque::new();
     while next_block < seal.blocks {
         check_work()?;
         check(&native)?;
-        for block in proof_page(namespace, object, &member.name, next_block)? {
+        let start = next_block
+            .checked_mul(BLOCK_BYTES as u64)
+            .ok_or_else(|| proof_error("proof block offset overflow"))?;
+        let end = next_block.saturating_add(PAGE_BLOCKS).min(seal.blocks);
+        let length = seal
+            .length
+            .min(end.saturating_mul(BLOCK_BYTES as u64))
+            .saturating_sub(start);
+        // Read-ahead stops at this page, so every hashed byte follows the
+        // page's opening native evidence check.
+        let mut reader = std::io::BufReader::with_capacity(IO_BYTES, (&native.file).take(length));
+        while next_block < end {
+            if pending.is_empty() {
+                pending = proof_page(namespace, object, &member.name, next_block)?;
+            }
+            let block = pending
+                .pop_front()
+                .ok_or_else(|| proof_error("proof page is empty"))?;
             let start = next_block
                 .checked_mul(BLOCK_BYTES as u64)
                 .ok_or_else(|| proof_error("proof block offset overflow"))?;
@@ -233,7 +258,7 @@ pub(super) fn authenticate_complete_member(
                 ));
             }
             let bytes = &mut buffer[..block.length as usize];
-            native.file.read_exact(bytes)?;
+            reader.read_exact(bytes)?;
             if blake3::hash(bytes).as_bytes() != &block.digest {
                 return Err(modified(
                     "current payload differs from producer-intended content",
@@ -242,6 +267,7 @@ pub(super) fn authenticate_complete_member(
             hash_block(&mut manifest, &block);
             next_block += 1;
         }
+        drop(reader);
         namespace.fault(
             super::faults::Point::MemberVerificationPage,
             permit.map(|permit| permit.operation_id()),
@@ -325,8 +351,8 @@ impl Verification {
             partial: 0,
             partial_hash: blake3::Hasher::new(),
             manifest: manifest_hasher(),
-            pending: VecDeque::with_capacity(PAGE_BLOCKS),
-            buffer: Box::new([0; BLOCK_BYTES]),
+            pending: VecDeque::with_capacity(PROOF_BLOCKS),
+            buffer: vec![0; IO_BYTES].into_boxed_slice(),
             complete: false,
             _memory: memory,
         };
@@ -432,14 +458,19 @@ impl Verification {
             return Ok(true);
         }
         let mut read = 0_u64;
-        let mut blocks = 0;
+        let mut blocks = 0_u64;
         let allowance = pass
             .request
             .bounds
             .max_delete_bytes
             .saturating_sub(pass.progress.verification_bytes)
-            .min(IO_BYTES as u64);
+            .min(PAGE_BYTES);
         pass.progress.verification_pages += 1;
+        // Read-ahead never outlives this page, so every hashed byte was read
+        // after the page's opening native evidence check.
+        let mut buffered_at = 0_u64;
+        let mut buffered = 0_usize;
+        let mut position = None;
         while self.next_block < self.seal.blocks && blocks < PAGE_BLOCKS {
             if Instant::now() >= pass.deadline {
                 break;
@@ -472,11 +503,23 @@ impl Verification {
                 }
                 let count =
                     ((block.length as usize - self.partial) as u64).min(allowance - read) as usize;
-                self.native
-                    .file
-                    .seek(SeekFrom::Start(start + self.partial as u64))?;
-                self.native.file.read_exact(&mut self.buffer[..count])?;
-                self.partial_hash.update(&self.buffer[..count]);
+                let offset = start + self.partial as u64;
+                if offset < buffered_at || offset + count as u64 > buffered_at + buffered as u64 {
+                    // The block lies within `current_length`, so this
+                    // read always covers at least `count` bytes.
+                    let length = (self.current_length - offset)
+                        .min(allowance - read)
+                        .min(IO_BYTES as u64) as usize;
+                    if position != Some(offset) {
+                        self.native.file.seek(SeekFrom::Start(offset))?;
+                    }
+                    self.native.file.read_exact(&mut self.buffer[..length])?;
+                    position = Some(offset + length as u64);
+                    buffered_at = offset;
+                    buffered = length;
+                }
+                let at = (offset - buffered_at) as usize;
+                self.partial_hash.update(&self.buffer[at..at + count]);
                 self.partial += count;
                 read += count as u64;
                 pass.progress.verification_bytes += count as u64;

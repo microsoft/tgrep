@@ -683,23 +683,37 @@ mod tests {
 
     #[test]
     fn collection_keeps_a_reserved_entry_in_a_full_operation_queue() {
-        let (_temp, namespace, _object, _path) = authenticated_fixture(b"queue");
-        let accept = |token: &str, kind: &str| {
-            namespace.accept_system_operation(
-                Token::parse(token).unwrap(),
-                kind,
-                serde_json::json!({}),
-            )
-        };
-        let work = namespace.policy().unwrap().policy.work;
-        for sequence in 0..work.queue_items + work.workers {
-            accept(&format!("build-{sequence}"), "build").unwrap();
+        for collection_first in [false, true] {
+            let (_temp, namespace, _object, _path) = authenticated_fixture(b"queue");
+            let accept = |token: &str, kind: &str| {
+                namespace.accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    kind,
+                    serde_json::json!({}),
+                )
+            };
+            let refused = |token: &str, kind: &str| {
+                let error = accept(token, kind).unwrap_err();
+                assert_eq!(error.reason_code, "operation-queue-limit", "{error:?}");
+            };
+            let work = namespace.policy().unwrap().policy.work;
+            // A collection on the maintenance worker leaves all shared capacity
+            // to other work.
+            if collection_first {
+                accept("collection-0", "collection").unwrap();
+            }
+            for sequence in 0..work.queue_items + work.workers {
+                accept(&format!("build-{sequence}"), "build").unwrap();
+            }
+            refused("build-overflow", "build");
+            if !collection_first {
+                accept("collection-0", "collection").unwrap();
+            }
+            // A second collection waits in the reserved entry; a third does not fit.
+            accept("collection-1", "collection").unwrap();
+            refused("collection-2", "collection");
+            refused("build-late", "build");
         }
-        let full = accept("build-overflow", "build").unwrap_err();
-        assert_eq!(full.reason_code, "operation-queue-limit", "{full:?}");
-        accept("collection", "collection").unwrap();
-        let second = accept("collection-overflow", "collection").unwrap_err();
-        assert_eq!(second.reason_code, "operation-queue-limit", "{second:?}");
     }
 
     #[test]
@@ -1454,6 +1468,44 @@ mod tests {
             let saved = namespace.operation(&operation.id).unwrap();
             assert_eq!(saved.state, OperationState::Cancelled);
             assert_eq!(saved.result, Some(serde_json::to_value(&result).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_collection_cancelled_before_it_runs_finishes_cancelled() {
+        // Without protected roots the cancellation is first seen when the
+        // reservation is refused; with them, while the roots resolve.
+        for protect in [false, true] {
+            let original = [b'a'; 8192];
+            let (temp, namespace, _object, path) = authenticated_fixture(&original);
+            let policy = namespace.policy().unwrap();
+            let request = CollectionRequest {
+                policy_version: policy.version,
+                allocation_version: namespace.allocation().unwrap().version,
+                bounds: CollectionBounds::from_policy(&policy.policy.collection),
+                cursor: None,
+                protect: if protect {
+                    vec![temp.path().to_path_buf()]
+                } else {
+                    Vec::new()
+                },
+            };
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse("cancelled-early").unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap();
+            assert!(namespace.cancel_operation(&operation.id).unwrap().cancelled);
+            let result = namespace.collect_pass(&operation.id, &request).unwrap();
+            assert!(result.cancelled, "{result:?}");
+            assert_eq!(result.examined, 0, "{result:?}");
+            assert!(!result.verification_context_retained);
+            let saved = namespace.operation(&operation.id).unwrap();
+            assert_eq!(saved.state, OperationState::Cancelled);
+            assert_eq!(saved.result, Some(serde_json::to_value(&result).unwrap()));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
         }
     }
 
@@ -3268,31 +3320,11 @@ impl Namespace {
             .checked_add(budget)
             .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
         let mut cancelled = false;
-        let protected = super::views::reusable_objects(self, &request.protect, || {
+        let protected = super::views::reusable_generations(self, &request.protect, || {
             cancelled = self.operation(operation)?.cancelled;
             Ok(!cancelled && Instant::now() < resolution_deadline)
         })?;
         let resolution = resolving.elapsed();
-        let mut verification = self.active_verification()?;
-        let permit = self.reserve(
-            operation,
-            None,
-            super::WorkRequest {
-                allocation_version: allocation.version,
-                staging_bytes: 0,
-                private_bytes: super::work::COLLECTION_PRIVATE_BYTES
-                    - if verification.context.is_some() {
-                        super::verification::MEMORY_BYTES
-                    } else {
-                        0
-                    },
-                slots: 1,
-            },
-        )?;
-        let start = Instant::now();
-        let deadline = start
-            .checked_add(budget.saturating_sub(resolution))
-            .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
         let mut cursor = request.cursor.clone().unwrap_or_default();
         let mut progress: CollectionProgress = if prior
             .progress
@@ -3307,6 +3339,48 @@ impl Namespace {
             cursor = next.clone();
         }
         progress.cancelled |= cancelled;
+        // A pass cancelled or out of budget before it holds the verifier and a
+        // reservation finishes without them and leaves the cursor where it was.
+        let unreserved = |mut progress: CollectionProgress, cursor| {
+            progress.next = Some(cursor);
+            progress.elapsed_nanos = Some(
+                u64::try_from(resolution.as_nanos())
+                    .map_err(|_| Error::corrupt("collection duration overflow"))?,
+            );
+            progress.elapsed_budget_exceeded = Some(resolution > budget);
+            progress.verification_context_retained = false;
+            self.save_collection_progress(operation, &mut progress, true)?;
+            Ok(progress)
+        };
+        let Some(protected) = protected else {
+            return unreserved(progress, cursor);
+        };
+        let mut verification = self.active_verification()?;
+        let permit = match self.reserve(
+            operation,
+            None,
+            super::WorkRequest {
+                allocation_version: allocation.version,
+                staging_bytes: 0,
+                private_bytes: super::work::COLLECTION_PRIVATE_BYTES
+                    - if verification.context.is_some() {
+                        super::verification::MEMORY_BYTES
+                    } else {
+                        0
+                    },
+                slots: 1,
+            },
+        ) {
+            Ok(permit) => permit,
+            Err(_) if self.operation(operation)?.cancelled => {
+                return unreserved(progress, cursor);
+            }
+            Err(error) => return Err(error),
+        };
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(budget.saturating_sub(resolution))
+            .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
         let revision =
             self.read(|connection| {
                 Ok(connection.query_row(
@@ -3322,9 +3396,7 @@ impl Namespace {
         }
         cursor.through_use.get_or_insert(revision);
         let mut complete = false;
-        // An interrupted resolution leaves the cursor where it was.
-        while let Some(protected) = &protected
-            && Instant::now() < deadline
+        while Instant::now() < deadline
             && progress.examined < request.bounds.max_examined
             && progress.removed < request.bounds.max_removed
             && progress.pages < request.bounds.max_pages
@@ -3392,7 +3464,7 @@ impl Namespace {
                 &id,
                 &mut super::verification::Pass {
                     request,
-                    protected,
+                    protected: &protected,
                     progress: &mut progress,
                     permit: &permit,
                     deadline,
@@ -3554,8 +3626,16 @@ impl Namespace {
         };
         let mut object = self.object(id)?;
         let mut eligibility = self.eligibility_locked(&object, true)?;
-        // Withdrawn objects are not reusable, so only published ones are kept.
-        if object.state == ObjectState::Published && pass.protected.contains(id) {
+        // Withdrawn objects are not reusable, so only published generations
+        // are kept. Matching by key also keeps a generation published for a
+        // protected key after the roots resolved.
+        if object.state == ObjectState::Published
+            && object.kind == ObjectKind::Generation
+            && object
+                .generation
+                .as_ref()
+                .is_some_and(|key| pass.protected.contains(key))
+        {
             eligibility.eligible = false;
             eligibility.reasons.push("protected-for-attach".into());
         }

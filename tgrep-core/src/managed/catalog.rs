@@ -1523,15 +1523,15 @@ impl Namespace {
             super::work::ensure_admission(transaction)?;
             let count: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
             if count >= u64::from(limits.max_receipts) { return Err(Error::pressure("operation-receipt-limit")); }
-            let queued: u64 = transaction.query_row(
-                "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
-                [], |row| unsigned(row, 0),
+            let (queued, collections): (u64, u64) = transaction.query_row(
+                "SELECT count(*),coalesce(sum(json_extract(record,'$.kind')='collection'),0) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
+                [], |row| Ok((unsigned(row, 0)?, unsigned(row, 1)?)),
             )?;
-            // Collection also has its own worker and queue entry, so a full
-            // backlog of other work cannot keep it from being accepted.
-            let capacity = u64::from(limits.queue_items)
-                + u64::from(limits.workers)
-                + u64::from(kind == "collection");
+            // Collection has its own worker and one reserved queue entry, so up
+            // to two collections never count against other work, and a full
+            // backlog of other work cannot keep collection from being accepted.
+            let dedicated = (collections + u64::from(kind == "collection")).min(2);
+            let capacity = u64::from(limits.queue_items) + u64::from(limits.workers) + dedicated;
             if queued >= capacity {
                 return Err(Error::pressure("operation-queue-limit"));
             }

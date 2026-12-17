@@ -629,7 +629,8 @@ impl JobQueueState {
 
     /// Queues the job unless `capacity` jobs are queued. One entry past it is
     /// reserved for maintenance, so a full foreground backlog cannot keep the
-    /// maintenance worker idle.
+    /// maintenance worker idle. The first queued maintenance job holds that
+    /// entry whether it arrived before or after the shared backlog.
     fn push(
         &mut self,
         id: Id,
@@ -638,7 +639,9 @@ impl JobQueueState {
         capacity: usize,
         remaining: Duration,
     ) -> bool {
-        if self.len() >= capacity + usize::from(class == JobClass::Maintenance) {
+        let reserved = class == JobClass::Maintenance
+            || !self.queued[JobClass::Maintenance.index()].is_empty();
+        if self.len() >= capacity + usize::from(reserved) {
             return false;
         }
         let due = at.checked_add(class.delay(remaining)).unwrap_or(at);
@@ -4306,6 +4309,22 @@ mod scheduling_tests {
         assert_eq!(queue.pop(), Some((verify, JobClass::Background)));
         assert_eq!(queue.pop(), None);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn job_queue_reserves_the_collection_entry_when_collection_arrives_first() {
+        let [collection, first, second, third] = job_ids();
+        let at = Instant::now();
+        let mut queue = JobQueueState::default();
+        assert!(queue.push(collection, JobClass::Maintenance, at, 3, Duration::MAX));
+        for id in [first, second, third] {
+            assert!(queue.push(id, JobClass::Foreground, at, 3, Duration::MAX));
+        }
+        let overflow = Id::parse("f".repeat(32)).unwrap();
+        for class in JobClass::ALL {
+            assert!(!queue.push(overflow.clone(), class, at, 3, Duration::MAX));
+        }
+        assert_eq!(queue.len(), 4);
     }
 
     #[test]

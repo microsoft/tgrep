@@ -37,8 +37,8 @@ pub(super) struct Active<'a> {
 
 pub(super) struct Pass<'a> {
     pub(super) request: &'a CollectionRequest,
-    /// Published objects the request's protected roots would reuse.
-    pub(super) protected: &'a std::collections::BTreeSet<Id>,
+    /// Generation keys the request's protected roots would reuse.
+    pub(super) protected: &'a std::collections::HashSet<crate::generations::GenerationKey>,
     pub(super) progress: &'a mut CollectionProgress,
     pub(super) permit: &'a Arc<WorkPermit>,
     pub(super) deadline: Instant,

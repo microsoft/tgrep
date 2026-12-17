@@ -2411,7 +2411,12 @@ fn collection_keeps_what_a_protected_root_would_reattach_to() {
     assert_ne!(rebuilt, generation);
     collect_until_protected(&mut fixture, &root, &rebuilt);
     assert_eq!(state(&fixture, &rebuilt), ObjectState::Published);
-    collect_until_removed(&mut fixture, &[], &rebuilt);
+
+    // A regular file now at the root protects nothing, even though the view
+    // recorded for that path still names the rebuilt generation's key.
+    fs::rename(&fixture.root, fixture.temp.path().join("moved-worktree")).unwrap();
+    fs::write(&fixture.root, b"").unwrap();
+    collect_until_removed(&mut fixture, &root, &rebuilt);
 }
 
 #[cfg(feature = "managed-test-hooks")]

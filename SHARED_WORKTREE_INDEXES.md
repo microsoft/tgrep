@@ -1813,18 +1813,20 @@ A request may also carry `"protect": ["<absolute worktree root>", ...]`, at most
 older daemons reject the unknown field. The pass then skips the published
 generation that each root's view would reattach to by key, for both its
 current pin and any pending attach, with skip reason `protected-for-attach`,
-even when bounded retention would evict it as a reuse cache. A generation
-rebuilt under the same key is protected as well. Checkpoints are not protected,
-because a fresh attach starts without one. A coordinator admitting a detached
-worktree passes its root, so the pass that frees room for it does not delete
-the index it is about to reuse and force a full rebuild. The hint is advisory
-and stored nowhere: a root that no longer exists, is not a directory or has no
-view protects nothing, retired objects stay retired, and the next request
-without the root makes them collectable again. Resolving the roots counts
-against the pass's `max_duration_ms` and stops on cancellation, before the pass
-takes the verifier or its reservation; a pass that cannot resolve them in time
-examines nothing, leaves its cursor in place and reports itself incomplete. A
-pass that finds only protected objects frees nothing. Previews ignore the hint.
+even when bounded retention would evict it as a reuse cache. The pass matches
+generations by key as it examines them, so a generation rebuilt under the same
+key, even while the pass runs, is protected as well. Checkpoints are not
+protected, because a fresh attach starts without one. A coordinator admitting a
+detached worktree passes its root, so the pass that frees room for it does not
+delete the index it is about to reuse and force a full rebuild. The hint is
+advisory and stored nowhere: a root that no longer exists, is not a directory
+or has no view protects nothing, retired objects stay retired, and the next
+request without the root makes them collectable again. Resolving the roots
+counts against the pass's `max_duration_ms` and stops on cancellation, before
+the pass takes the verifier or its reservation; a pass that cannot resolve them
+in time, or is cancelled before it holds its reservation, examines nothing,
+leaves its cursor in place and finishes incomplete or cancelled. A pass that
+finds only protected objects frees nothing. Previews ignore the hint.
 
 The managed daemon schedules background recovery and collection traversals
 with an exponential backoff (base `retry_ms`, up to 64x). A pass that reclaims
@@ -1888,9 +1890,12 @@ due. This trades a bounded scheduling lag for less catalog I/O competing with
 running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, in three
-classes; a collection pass may take one entry beyond that, both in the queue and
-in durable acceptance, so a full backlog cannot shut out the pass that frees
-storage. Foreground covers attachment, migration, refresh, metadata mutations,
+classes. One more entry is reserved for a queued collection pass, whether it
+arrived before or after the backlog. Durable acceptance likewise admits
+`work.queue_items` plus `work.workers` other operations and up to two
+collection passes beyond them, one running and one waiting, so a full backlog
+cannot shut out the pass that frees storage. Foreground covers attachment,
+migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving
 verification and automatic advancement of ready views. `work.workers` shared

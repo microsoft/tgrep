@@ -17,7 +17,7 @@ use crate::worktrees::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -276,18 +276,20 @@ fn view_at_root(
         .transpose()
 }
 
-/// The published generations that attaching each root again would reuse by
-/// key: its view's current generation and the one a pending attach targets. A
-/// detached view keeps both pins in its record after it drops its references,
-/// so a generation stays reusable until collection removes it. Checkpoints are
-/// not protected because a fresh attach starts without one. A root that does
-/// not exist, is not a directory or has no view contributes nothing. `proceed`
-/// runs before each root resolves; once it returns false, nothing is protected.
-pub(crate) fn reusable_objects(
+/// The generation keys that attaching each root again would reuse: its view's
+/// current generation and the one a pending attach targets. A detached view
+/// keeps both pins in its record after it drops its references, so a
+/// generation stays reusable until collection removes it. Collection keeps a
+/// published generation with one of these keys, including one published after
+/// the roots resolved. Checkpoints are not protected because a fresh attach
+/// starts without one. A root that does not exist, is not a directory or has no
+/// view contributes nothing. `proceed` runs before each root resolves; once it
+/// returns false, nothing is protected.
+pub(crate) fn reusable_generations(
     namespace: &Namespace,
     roots: &[PathBuf],
     mut proceed: impl FnMut() -> Result<bool>,
-) -> Result<Option<BTreeSet<Id>>> {
+) -> Result<Option<HashSet<GenerationKey>>> {
     if roots.iter().any(|root| !root.is_absolute()) {
         return Err(Error::invalid("protected roots must be absolute"));
     }
@@ -296,8 +298,11 @@ pub(crate) fn reusable_objects(
         if !proceed()? {
             return Ok(None);
         }
-        match std::fs::canonicalize(root) {
-            Ok(root) => natives.push(NativePath::from_path(&root)?),
+        let resolved = std::fs::canonicalize(root)
+            .and_then(|root| Ok((std::fs::metadata(&root)?.is_dir(), root)));
+        match resolved {
+            Ok((true, root)) => natives.push(NativePath::from_path(&root)?),
+            Ok((false, _)) => {}
             Err(error)
                 if matches!(
                     error.kind(),
@@ -306,25 +311,18 @@ pub(crate) fn reusable_objects(
             Err(error) => return Err(error.into()),
         }
     }
+    let mut keys = HashSet::new();
+    if natives.is_empty() {
+        return Ok(Some(keys));
+    }
     namespace.read(|connection| {
-        let mut objects = BTreeSet::new();
         for root in &natives {
-            let Some(view) = view_at_root(connection, root)? else {
-                continue;
-            };
-            let keys = view.current.map(|pin| pin.key).into_iter();
-            for key in keys.chain(view.pending.map(|pin| pin.key)) {
-                let id: Option<String> = connection
-                    .query_row(
-                        "SELECT id FROM objects WHERE kind='generation' AND logical_key=?1 AND state='published'",
-                        [text(&key)?],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                objects.extend(id.map(Id::parse).transpose()?);
+            if let Some(view) = view_at_root(connection, root)? {
+                keys.extend(view.current.map(|pin| pin.key));
+                keys.extend(view.pending.map(|pin| pin.key));
             }
         }
-        Ok(Some(objects))
+        Ok(Some(keys))
     })
 }
 

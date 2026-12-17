@@ -1523,16 +1523,24 @@ impl Namespace {
             super::work::ensure_admission(transaction)?;
             let count: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
             if count >= u64::from(limits.max_receipts) { return Err(Error::pressure("operation-receipt-limit")); }
-            let (queued, collections): (u64, u64) = transaction.query_row(
-                "SELECT count(*),coalesce(sum(json_extract(record,'$.kind')='collection'),0) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
-                [], |row| Ok((unsigned(row, 0)?, unsigned(row, 1)?)),
+            let queued: u64 = transaction.query_row(
+                "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
+                [], |row| unsigned(row, 0),
             )?;
             // Collection has its own worker and one reserved queue entry, so up
             // to two collections never count against other work, and a full
             // backlog of other work cannot keep collection from being accepted.
-            let dedicated = (collections + u64::from(kind == "collection")).min(2);
-            let capacity = u64::from(limits.queue_items) + u64::from(limits.workers) + dedicated;
-            if queued >= capacity {
+            // Only within those two entries does admission depend on how many
+            // pending operations are collections, so only then are records read.
+            let shared = u64::from(limits.queue_items) + u64::from(limits.workers);
+            let admitted = queued < shared || (queued < shared + 2 && {
+                let collections: u64 = transaction.query_row(
+                    "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling') AND json_extract(record,'$.kind')='collection'",
+                    [], |row| unsigned(row, 0),
+                )?;
+                queued < shared + (collections + u64::from(kind == "collection")).min(2)
+            });
+            if !admitted {
                 return Err(Error::pressure("operation-queue-limit"));
             }
             let operation = OperationRecord {

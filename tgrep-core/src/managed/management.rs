@@ -78,7 +78,7 @@ impl Namespace {
     pub fn hold_operation(&self, id: &Id) -> Result<OperationReadGuard> {
         // The bound matches the catalog's, so every admitted receipt can be
         // held. Other work holds at most `max_receipts` of them, which leaves
-        // the collection reserve to collection.
+        // the collection reserve to scheduled passes.
         let limit = (u64::from(self.policy()?.policy.work.max_receipts)
             + super::catalog::COLLECTION_RESERVE) as usize;
         let mut readers = self
@@ -229,7 +229,8 @@ impl Namespace {
     pub fn acknowledge_system_operations(&self, protected: &[Id]) -> Result<bool> {
         // A finished receipt that still protects preparation or a reference.
         const REFERENCED: &str = "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_id=operations.id))";
-        let keep = self.policy()?.policy.work.page_objects.max(1);
+        let work = self.policy()?.policy.work;
+        let keep = work.page_objects.max(1);
         let (through, finished) = self.read(|connection| {
             let retained = connection
                 .query_row(
@@ -238,6 +239,9 @@ impl Namespace {
                     |row| unsigned(row, 0),
                 )?
                 .saturating_sub(u64::from(keep));
+            let pressure = connection.query_row("SELECT count(*) FROM operations", [], |row| {
+                unsigned(row, 0)
+            })? >= u64::from(work.max_receipts);
             let mut through = retained;
             for id in protected {
                 let sequence: Option<u64> = connection
@@ -251,12 +255,15 @@ impl Namespace {
                     through = through.min(sequence.saturating_sub(1));
                 }
             }
+            // Under receipt pressure a finished scheduled pass leaves even the
+            // newest `keep`: the scheduler reads its result before it stops
+            // protecting it, and its fresh token is never replayed.
             let mut statement = connection.prepare(&format!(
-                "SELECT id, sequence FROM operations WHERE scope=?1 AND sequence<=?2 AND state IN ('completed','cancelled','failed') AND NOT {REFERENCED}"
+                "SELECT id, sequence FROM operations WHERE scope=?1 AND (sequence<=?2 OR (?3 AND json_extract(record,'$.kind')='collection')) AND state IN ('completed','cancelled','failed') AND NOT {REFERENCED}"
             ))?;
             let finished = statement
                 .query_map(
-                    params![self.instance().as_str(), sql_integer(retained)?],
+                    params![self.instance().as_str(), sql_integer(retained)?, pressure],
                     |row| Ok((row.get::<_, String>(0)?, unsigned(row, 1)?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -271,7 +278,11 @@ impl Namespace {
         // so receipts that finish behind a long build or reconciliation would
         // otherwise fill `work.max_receipts` and refuse all later work,
         // collection included. They go one at a time, under the checks the
-        // watermark applies; the newest `keep` stay, so sequences still grow.
+        // watermark applies. The newest `keep` stay, so a deleted receipt's
+        // sequence is not allocated again, except that a consumed scheduled
+        // pass retired under pressure may lend its sequence to the next system
+        // operation; system replays are found by token, and the scheduler's
+        // tokens are fresh, so nothing resolves through that sequence.
         let readers = self
             .operation_readers
             .lock()

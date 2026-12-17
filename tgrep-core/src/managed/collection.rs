@@ -793,6 +793,90 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_passes_continue_while_builds_and_client_collections_hold_the_receipt_limit() {
+        use crate::managed::{OperationToken, OwnerGuard};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.workers = 1;
+        policy.work.queue_items = 1;
+        policy.work.max_receipts = 3;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let prepared = namespace.prepare_owner().unwrap();
+        let owner = OwnerGuard::claim(prepared.claim).unwrap();
+        namespace.register_owner(owner.registration()).unwrap();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let client = |sequence: u64| OperationToken {
+            scope: owner.registration().owner.clone(),
+            sequence,
+            token: Token::parse(format!("client-collection-{sequence}")).unwrap(),
+        };
+        let accept_client = |sequence: u64| {
+            namespace.accept_operation(
+                client(sequence),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+        };
+        // A client's finished collection keeps its receipt until the client
+        // acknowledges it.
+        let unacknowledged = accept_client(1).unwrap();
+        namespace
+            .record_operation_result(&unacknowledged.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        // Two held builds fill the shared queue and, with it, the receipt limit.
+        let builds: Vec<_> = ["build-0", "build-1"]
+            .into_iter()
+            .map(|token| {
+                namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let _held: Vec<_> = builds
+            .iter()
+            .map(|build| namespace.hold_operation(&build.id).unwrap())
+            .collect();
+        let protected: Vec<_> = builds.iter().map(|build| build.id.clone()).collect();
+        // Client collections take the plain limits, so they cannot occupy the
+        // scheduler's reserve.
+        let error = accept_client(2).unwrap_err();
+        assert_eq!(error.reason_code, "operation-receipt-limit", "{error:?}");
+        for pass in 0..3 {
+            let collection = namespace
+                .accept_system_operation(
+                    Token::parse(format!("collection-{pass}")).unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap_or_else(|error| panic!("pass {pass} was refused: {error:?}"));
+            let progress = namespace.collect_pass(&collection.id, &request).unwrap();
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            // The scheduler reads a finished pass before it stops protecting it.
+            namespace.operation(&collection.id).unwrap();
+            namespace.acknowledge_system_operations(&protected).unwrap();
+        }
+        let retained = namespace.operation_for_token(&client(1)).unwrap();
+        assert_eq!(
+            retained.map(|operation| operation.id),
+            Some(unacknowledged.id)
+        );
+    }
+
+    #[test]
     fn passes_that_finish_beside_a_long_build_do_not_fill_the_receipt_limit() {
         let temp = tempfile::tempdir().unwrap();
         let mut policy = crate::managed::policy::fixture_policy();

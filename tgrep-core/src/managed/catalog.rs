@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Pending collection passes admitted beyond the shared queue and receipt
-/// limits: one runs on the maintenance worker, one waits in its reserved entry.
+/// Pending scheduled collection passes admitted beyond the shared queue and
+/// receipt limits: one runs on the maintenance worker, one waits in its
+/// reserved entry.
 pub(crate) const COLLECTION_RESERVE: u64 = 2;
 
 const SCHEMA: &str = "
@@ -1535,20 +1536,25 @@ impl Namespace {
                 "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
                 [], |row| unsigned(row, 0),
             )?;
-            // Collection has its own worker and one reserved queue entry, so up
-            // to two pending collections count against neither the queue nor
-            // the receipt limit for other work, and neither a full backlog nor
-            // a full receipt table can keep collection from being accepted.
-            // Only within those two entries does admission depend on how many
-            // pending operations are collections, so only then are records read.
+            // Scheduled collection has its own worker and one reserved queue
+            // entry, so up to two pending scheduled passes count against
+            // neither the queue nor the receipt limit for other work, and
+            // neither a full backlog nor a full receipt table can keep them
+            // from being accepted. Client and offline collections take the
+            // plain limits: their receipts stay until their owner acknowledges
+            // them, so they must not occupy the scheduler's reserve. Only
+            // within those two entries does admission depend on how many
+            // pending operations are scheduled passes, so only then are
+            // records read.
             let max_receipts = u64::from(limits.max_receipts);
             let shared = u64::from(limits.queue_items) + u64::from(limits.workers);
             let reserve = if (receipts >= max_receipts || queued >= shared) && receipts < max_receipts + COLLECTION_RESERVE && queued < shared + COLLECTION_RESERVE {
                 let collections: u64 = transaction.query_row(
-                    "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling') AND json_extract(record,'$.kind')='collection'",
-                    [], |row| unsigned(row, 0),
+                    "SELECT count(*) FROM operations WHERE scope=?1 AND state IN ('accepted','preparing','cancelling') AND json_extract(record,'$.kind')='collection'",
+                    [self.instance.as_str()], |row| unsigned(row, 0),
                 )?;
-                (collections + u64::from(kind == "collection")).min(COLLECTION_RESERVE)
+                let scheduled = kind == "collection" && token.scope == self.instance;
+                (collections + u64::from(scheduled)).min(COLLECTION_RESERVE)
             } else {
                 0
             };

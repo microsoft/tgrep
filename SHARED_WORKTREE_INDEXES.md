@@ -1893,15 +1893,21 @@ Accepted work waits in one queue of at most `work.queue_items` jobs, in three
 classes. One more entry is reserved for a queued collection pass, whether it
 arrived before or after the backlog. Durable acceptance likewise admits
 `work.queue_items` plus `work.workers` other operations and up to two
-collection passes beyond them, one running and one waiting, so a full backlog
-cannot shut out the pass that frees storage. The same two pending passes may
-also exceed `work.max_receipts`, so retained receipts that fill the table do
-not block collection either. The daemon holds a reader on the receipt of every
-queued or running job, and those readers are bounded by `work.max_receipts`
-plus the same two entries, so jobs that fill the receipt limit cannot keep an
-admitted pass from being queued. Finished internal receipts are pruned past
-the newest `work.page_objects` even while a long build or reconciliation is
-still running, so receipts that finish beside it do not fill the limit.
+scheduled collection passes beyond them, one running and one waiting, so a
+full backlog cannot shut out the pass that frees storage. The same two pending
+passes may also exceed `work.max_receipts`, so retained receipts that fill the
+table do not block scheduled collection either. Collections an owner requests,
+and offline `collections.run`, take the plain limits: their receipts stay
+until the owner acknowledges them, so they cannot occupy the scheduler's
+reserve. The daemon holds a reader on the receipt of every queued or running
+job, and those readers are bounded by `work.max_receipts` plus the same two
+entries, so jobs that fill the receipt limit cannot keep an admitted pass from
+being queued. Finished internal receipts are pruned past the newest
+`work.page_objects` even while a long build or reconciliation is still
+running, so receipts that finish beside it do not fill the limit. While the
+receipt table is full, a finished scheduled pass's receipt is also retired
+once the scheduler has read its result, even among the newest
+`work.page_objects`, so consecutive passes do not fill the limit themselves.
 Foreground covers attachment, migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving

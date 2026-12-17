@@ -36,6 +36,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let operation = namespace
             .accept_system_operation(
@@ -166,6 +167,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let mut total = CollectionProgress::default();
         for sequence in 0..16 {
@@ -195,6 +197,7 @@ mod tests {
                 max_pages: 1,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut bytes = 0;
         let mut restarts = 0;
@@ -286,6 +289,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let (mut passes, mut pages, mut verified) = (0_u32, 0_u32, 0_u64);
         while namespace.object(&object.id).unwrap().state != ObjectState::Removed {
@@ -394,6 +398,7 @@ mod tests {
                     &namespace.policy().unwrap().policy.collection,
                 ),
                 cursor: progress.next,
+                protect: Vec::new(),
             },
             "after-control-contention",
         );
@@ -551,31 +556,52 @@ mod tests {
         namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"].clone()
     }
 
+    /// Reserves for a new system operation of `kind`.
+    fn hold(
+        namespace: &Arc<Namespace>,
+        request: &CollectionRequest,
+        token: &str,
+        kind: &str,
+        private_bytes: u64,
+        slots: u32,
+    ) -> Result<Arc<crate::managed::WorkPermit>> {
+        let operation = namespace
+            .accept_system_operation(Token::parse(token).unwrap(), kind, serde_json::json!({}))
+            .unwrap();
+        namespace.reserve(
+            &operation.id,
+            None,
+            WorkRequest {
+                allocation_version: request.allocation_version,
+                staging_bytes: 4096,
+                private_bytes,
+                slots,
+            },
+        )
+    }
+
+    /// Shared private work memory not yet reserved or retained.
+    fn free_shared_private_bytes(namespace: &Namespace) -> u64 {
+        let usage = namespace.work_usage().unwrap();
+        namespace
+            .allocation()
+            .unwrap()
+            .private_work_bytes
+            .min(namespace.policy().unwrap().policy.work.private_work_bytes)
+            - usage.reserved_private_bytes
+            - usage.memory.unreserved_retained_private_estimate_bytes
+    }
+
     #[test]
     fn a_pass_that_cannot_reserve_work_keeps_the_retained_proof() {
         let (_temp, namespace, _object, _path) =
             authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);
         let (request, _) = cached_prefix(&namespace, "prefix");
-        let holder = namespace
-            .accept_system_operation(
-                Token::parse("slot-holder").unwrap(),
-                "build",
-                serde_json::json!({}),
-            )
-            .unwrap();
-        let slots = namespace
-            .reserve(
-                &holder.id,
-                None,
-                WorkRequest {
-                    allocation_version: request.allocation_version,
-                    staging_bytes: 4096,
-                    private_bytes: 4096,
-                    slots: namespace.policy().unwrap().policy.work.workers,
-                },
-            )
-            .unwrap();
+        let workers = namespace.policy().unwrap().policy.work.workers;
+        let lane = hold(&namespace, &request, "lane-holder", "collection", 4096, 1).unwrap();
+        // Another pass in the lane leaves every shared slot to foreground work.
+        let slots = hold(&namespace, &request, "slot-holder", "build", 4096, workers).unwrap();
         let starved = namespace
             .accept_system_operation(
                 Token::parse("starved").unwrap(),
@@ -587,11 +613,72 @@ mod tests {
         assert_eq!(error.reason_code, "work-slot-allocation", "{error:?}");
         assert_eq!(verified_prefix_bytes(&namespace), 4096);
 
+        drop(lane);
         drop(slots);
         let resumed = request_pass(&namespace, &request, "resume");
         assert_eq!(resumed.errors, 0, "{resumed:?}");
         assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
         assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_pass_progresses_while_foreground_work_holds_every_shared_slot_and_byte() {
+        let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let workers = namespace.policy().unwrap().policy.work.workers;
+        let build = hold(
+            &namespace,
+            &request,
+            "build",
+            "build",
+            free_shared_private_bytes(&namespace),
+            workers,
+        )
+        .unwrap();
+        let Err(refused) = hold(&namespace, &request, "refused", "build", 4096, 1) else {
+            panic!("a build was admitted past the shared private budget");
+        };
+        assert_eq!(
+            refused.reason_code, "private-work-allocation",
+            "{refused:?}"
+        );
+
+        let pass = request_pass(&namespace, &request, "during-build");
+        assert_eq!(pass.errors, 0, "{pass:?}");
+        assert_eq!(pass.verification_restarts, 0, "{pass:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+        let drained = sweep(&namespace, "drain-during-build");
+        assert_eq!(drained.errors, 0, "{drained:?}");
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::Removed
+        );
+        drop(build);
+    }
+
+    #[test]
+    fn readers_take_shared_memory_left_while_a_pass_holds_its_lane() {
+        let (_temp, namespace, _object, _path) = authenticated_fixture(b"lane");
+        let request = CollectionRequest {
+            policy_version: namespace.policy().unwrap().version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&namespace.policy().unwrap().policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let shared = free_shared_private_bytes(&namespace) - 128 * 1024;
+        let _build = hold(&namespace, &request, "build", "build", shared, 1).unwrap();
+        let _lane = hold(&namespace, &request, "lane", "collection", 1024 * 1024, 1).unwrap();
+        let reader = namespace.verification_scratch(64 * 1024).unwrap();
+        let Err(error) = namespace.verification_scratch(128 * 1024) else {
+            panic!("a reader was admitted past the shared private budget");
+        };
+        assert_eq!(
+            error.reason_code, "retained-private-allocation",
+            "{error:?}"
+        );
+        drop(reader);
     }
 
     #[test]
@@ -1140,6 +1227,7 @@ mod tests {
                 max_pages: 4,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut reclaimed = 0;
         let mut removed = 0;
@@ -1941,6 +2029,7 @@ mod tests {
                 max_pages: 1,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut reclaimed = 0;
         let mut removed = 0;
@@ -2722,7 +2811,15 @@ pub struct CollectionRequest {
     pub allocation_version: u64,
     pub bounds: CollectionBounds,
     pub cursor: Option<CollectionCursor>,
+    /// Worktree roots about to be attached. A pass leaves the published
+    /// generation and checkpoint of each root's view in place, because
+    /// reclaiming them only makes that attachment rebuild the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protect: Vec<std::path::PathBuf>,
 }
+
+/// Bounds the roots one collection request may protect.
+const MAX_PROTECTED_ROOTS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3137,6 +3234,10 @@ impl Namespace {
             return Err(Error::stale_version(allocation.version));
         }
         request.bounds.validate(&policy.policy.collection)?;
+        if request.protect.len() > MAX_PROTECTED_ROOTS {
+            return Err(Error::invalid("collection protects too many roots"));
+        }
+        let protected = super::views::reusable_objects(self, &request.protect)?;
         let mut verification = self.active_verification()?;
         let permit = self.reserve(
             operation,
@@ -3144,7 +3245,7 @@ impl Namespace {
             super::WorkRequest {
                 allocation_version: allocation.version,
                 staging_bytes: 0,
-                private_bytes: 2 * 1024 * 1024
+                private_bytes: super::work::COLLECTION_PRIVATE_BYTES
                     - if verification.context.is_some() {
                         super::verification::MEMORY_BYTES
                     } else {
@@ -3253,6 +3354,7 @@ impl Namespace {
                 &id,
                 &mut super::verification::Pass {
                     request,
+                    protected: &protected,
                     progress: &mut progress,
                     permit: &permit,
                     deadline,
@@ -3413,7 +3515,12 @@ impl Namespace {
             Err(error) => return Err(error),
         };
         let mut object = self.object(id)?;
-        let eligibility = self.eligibility_locked(&object, true)?;
+        let mut eligibility = self.eligibility_locked(&object, true)?;
+        // Withdrawn objects are not reusable, so only published ones are kept.
+        if object.state == ObjectState::Published && pass.protected.contains(id) {
+            eligibility.eligible = false;
+            eligibility.reasons.push("protected-for-attach".into());
+        }
         if !eligibility.eligible {
             pass.progress.skipped += 1;
             if pass.progress.details.len() < self.policy()?.policy.work.page_objects as usize {

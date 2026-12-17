@@ -17,7 +17,7 @@ use crate::worktrees::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -261,6 +261,49 @@ fn root_key(root: &NativePath) -> Result<String> {
     Ok(blake3::hash(text(root)?.as_bytes()).to_hex().to_string())
 }
 
+fn view_at_root(
+    connection: &rusqlite::Connection,
+    root: &NativePath,
+) -> Result<Option<ViewRecord>> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT record FROM records WHERE kind='view-root' AND id=?1",
+            [root_key(root)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    id.map(|id| view_row(connection, &serde_json::from_str(&id)?))
+        .transpose()
+}
+
+/// The objects that attaching each root again would reuse: its view's current
+/// generation and checkpoint. A detached view keeps both in its record after
+/// it drops its references, so they stay reusable until collection removes
+/// them. A root that no longer exists, or has no view, contributes nothing.
+pub(crate) fn reusable_objects(namespace: &Namespace, roots: &[PathBuf]) -> Result<BTreeSet<Id>> {
+    let mut natives = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !root.is_absolute() {
+            return Err(Error::invalid("protected roots must be absolute"));
+        }
+        match std::fs::canonicalize(root) {
+            Ok(root) => natives.push(NativePath::from_path(&root)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    namespace.read(|connection| {
+        let mut objects = BTreeSet::new();
+        for root in &natives {
+            if let Some(view) = view_at_root(connection, root)? {
+                objects.extend(view.current.and_then(|pin| pin.incarnation));
+                objects.extend(view.checkpoint);
+            }
+        }
+        Ok(objects)
+    })
+}
+
 fn lease_key(owner: Option<&Id>, token: &Token) -> String {
     format!("{}:{}", owner.map_or("legacy", Id::as_str), token.as_str())
 }
@@ -497,18 +540,8 @@ impl ViewManager {
 
     pub fn lookup(&self, root: &Path) -> Result<Option<ViewRecord>> {
         let native = NativePath::from_path(&std::fs::canonicalize(root)?)?;
-        let key = root_key(&native)?;
-        self.namespace.read(|connection| {
-            let id: Option<String> = connection
-                .query_row(
-                    "SELECT record FROM records WHERE kind='view-root' AND id=?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            id.map(|id| view_row(connection, &serde_json::from_str(&id)?))
-                .transpose()
-        })
+        self.namespace
+            .read(|connection| view_at_root(connection, &native))
     }
 
     fn optional_slot(&self, id: &Id) -> Result<Option<Arc<ViewSlot>>> {

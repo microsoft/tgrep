@@ -114,7 +114,7 @@ fn hello(namespace: &Namespace) -> Result<Value> {
             "bounded-storage-inventory","namespace-discovery","maintenance-diagnostics",
             "private-rpc-authentication","bounded-reconciliation","reconciliation-phase-metrics",
             "event-driven-native-reconciliation","serving-native-periodic-verification",
-            "content-eligibility-profile","paged-results","filtered-files"
+            "content-eligibility-profile","paged-results","filtered-files","collection-protect"
         ],
         "profile":IndexingProfile::default(),
         "policy":namespace.policy()?,"allocation":namespace.allocation()?,
@@ -703,18 +703,26 @@ impl JobQueue {
             .lock()
             .push(id, class, Instant::now(), self.capacity, remaining);
         if pushed {
-            self.available.notify_one();
+            // Workers wait for different classes, so wake them all.
+            self.available.notify_all();
         }
         pushed
     }
 
-    /// Waits up to `timeout` for a job and marks it running.
-    fn pop(&self, timeout: Duration) -> Option<RunningJob<'_>> {
+    /// Waits up to `timeout` for a job, of `class` when given, and marks it
+    /// running.
+    fn pop(&self, class: Option<JobClass>, timeout: Duration) -> Option<RunningJob<'_>> {
         let (mut state, _) = self
             .available
-            .wait_timeout_while(self.lock(), timeout, |state| state.is_empty())
+            .wait_timeout_while(self.lock(), timeout, |state| match class {
+                Some(class) => state.queued[class.index()].is_empty(),
+                None => state.is_empty(),
+            })
             .unwrap_or_else(PoisonError::into_inner);
-        let (id, class) = state.pop()?;
+        let (id, class) = match class {
+            Some(class) => (state.queued[class.index()].pop_front()?.id, class),
+            None => state.pop()?,
+        };
         state.running.push((id.clone(), class, Instant::now()));
         Some(RunningJob { queue: self, id })
     }
@@ -2819,11 +2827,17 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
             }
         }
         let _shutdown = Shutdown(&state.stopping, &accepting);
-        for _ in 0..policy.work.workers {
+        // One extra worker runs only collection, which admission charges to
+        // its own lane, so reclamation progresses while builds hold every
+        // shared worker.
+        let classes = (0..policy.work.workers)
+            .map(|_| None)
+            .chain([Some(JobClass::Maintenance)]);
+        for class in classes {
             let state = Arc::clone(&state);
             scope.spawn(move || {
                 while !state.stopping.load(Ordering::Acquire) {
-                    let Some(job) = state.jobs.pop(Duration::from_millis(50)) else {
+                    let Some(job) = state.jobs.pop(class, Duration::from_millis(50)) else {
                         continue;
                     };
                     let id = job.id().clone();
@@ -3191,7 +3205,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                             }
                             let request = CollectionRequest { policy_version: policy.version,
                                 allocation_version: scheduler.namespace.allocation()?.version,
-                                bounds: CollectionBounds::from_policy(&policy.policy.collection), cursor: collection_cursor.clone() };
+                                bounds: CollectionBounds::from_policy(&policy.policy.collection), cursor: collection_cursor.clone(), protect: Vec::new() };
                             // A failed acceptance backs off instead of being
                             // retried on every tick.
                             last_collection = Instant::now();
@@ -4404,11 +4418,11 @@ mod scheduling_tests {
     fn job_queue_reports_queued_and_running_work() {
         let [first, second, third, absent] = job_ids();
         let queue = JobQueue::new(2);
-        assert!(queue.pop(Duration::from_millis(1)).is_none());
+        assert!(queue.pop(None, Duration::from_millis(1)).is_none());
         assert!(queue.push(first.clone(), JobClass::Background, Duration::MAX));
         assert!(queue.push(second.clone(), JobClass::Foreground, Duration::MAX));
         assert!(!queue.push(third, JobClass::Foreground, Duration::MAX));
-        let running = queue.pop(Duration::from_millis(1)).unwrap();
+        let running = queue.pop(None, Duration::from_millis(1)).unwrap();
         assert_eq!(running.id(), &second);
         assert!(queue.running(&second));
         assert!(!queue.running(&first));
@@ -4433,6 +4447,34 @@ mod scheduling_tests {
         drop(running);
         assert!(!queue.running(&second));
         assert_eq!(queue.snapshot()["running"], json!([]));
+    }
+
+    #[test]
+    fn maintenance_worker_takes_only_collection_while_shared_workers_are_busy() {
+        let [client, collection, verify, _] = job_ids();
+        let queue = JobQueue::new(3);
+        assert!(queue.push(client.clone(), JobClass::Foreground, Duration::MAX));
+        assert!(queue.push(verify.clone(), JobClass::Background, Duration::MAX));
+        assert!(
+            queue
+                .pop(Some(JobClass::Maintenance), Duration::from_millis(1))
+                .is_none()
+        );
+        let build = queue.pop(None, Duration::from_millis(1)).unwrap();
+        assert_eq!(build.id(), &client);
+        let waiter = thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                queue
+                    .pop(Some(JobClass::Maintenance), Duration::from_secs(60))
+                    .map(|job| job.id().clone())
+            });
+            // The busy shared worker's pass must not delay the lane.
+            assert!(queue.push(collection.clone(), JobClass::Maintenance, Duration::MAX));
+            waiter.join().unwrap()
+        });
+        assert_eq!(waiter, Some(collection));
+        assert!(queue.running(&client));
+        assert_eq!(queue.snapshot()["queued"]["background"]["depth"], 1);
     }
 }
 

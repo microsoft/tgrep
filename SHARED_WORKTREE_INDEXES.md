@@ -1808,6 +1808,18 @@ Caller bounds may tighten, not enlarge, policy bounds. Persist the returned
 only to recover that pass's receipt. A one-page pass can resume an already
 selected object's members without spending its only page selecting it again.
 
+A request may also carry `"protect": ["<absolute worktree root>", ...]`, at most
+64 roots. Daemons that accept it advertise the `collection-protect` capability;
+older daemons reject the unknown field. The pass then skips the published
+generation and checkpoint that each root's view would reattach to, with skip
+reason `protected-for-attach`, even when bounded retention would evict them as a
+reuse cache. A coordinator admitting a detached worktree passes its root, so the
+pass that frees room for it does not delete the index it is about to reuse and
+force a full rebuild. The hint is advisory and stored nowhere: a root that no
+longer exists or has no view protects nothing, retired objects stay retired,
+and the next request without the root makes them collectable again. A pass
+that finds only protected objects frees nothing. Previews ignore the hint.
+
 The managed daemon schedules background recovery and collection traversals
 with an exponential backoff (base `retry_ms`, up to 64x). A pass that reclaims
 or changes something resets the backoff, and the rest of that traversal
@@ -1870,8 +1882,9 @@ due. This trades a bounded scheduling lag for less catalog I/O competing with
 running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, served by
-`work.workers` workers, in three classes. Foreground covers attachment,
-migration, refresh, metadata mutations, owner-requested adaptive advancement
+`work.workers` shared workers and one more worker that runs only maintenance
+jobs, in three classes. Foreground covers attachment, migration, refresh,
+metadata mutations, owner-requested adaptive advancement
 and reconciliation of a view that is not ready. Maintenance covers collection
 passes. Background covers serving verification and automatic advancement of
 ready views. A free worker runs the job whose queue time plus class delay is
@@ -1903,6 +1916,20 @@ in this process. `scheduler.collection_in_flight` spans a collection pass from
 acceptance to completion, `collection_queued` means it is queued or running in
 this process, and `collection_running` means a worker is executing it, which is
 what maintenance `collection.in_flight` counts.
+
+Collection is what frees storage, so it has its own admission lane: one work
+slot and 2 MiB of private work memory beyond the policy and allocation limits.
+A collection pass is admitted while all reservations fit the shared limits
+plus the lane. Every other reservation must fit the shared limits after
+subtracting what the lane covers, and readers may use only the shared private
+memory left by reservations outside the lane. Reservations therefore never
+exceed the shared limits by more than one slot and 2 MiB, and a long build that
+holds every shared slot and all private work memory no longer keeps
+pending-deletion bytes charged until it ends. Together with the maintenance
+worker, a queued pass starts while every shared worker is busy. A pass that
+resumes a retained verification context reserves 2 MiB less the context's
+memory, which stays charged as retained private state; until that context
+expires, it can delay other admissions by up to that amount.
 
 Checkpoints are delta-only, bound to exact namespace, repository, root identity,
 view/version, base key/incarnation/fingerprint and processed epoch. Publication

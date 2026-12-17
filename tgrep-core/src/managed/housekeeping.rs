@@ -182,6 +182,7 @@ mod tests {
             allocation_version: 1,
             bounds: CollectionBounds::from_policy(&namespace.policy().unwrap().policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let mut request = request;
         for sequence in 3..100 {
@@ -313,6 +314,7 @@ mod tests {
                     &namespace.policy().unwrap().policy.collection,
                 ),
                 cursor: None,
+                protect: Vec::new(),
             };
             let operation = namespace
                 .accept_operation(

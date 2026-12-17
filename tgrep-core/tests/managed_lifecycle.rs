@@ -2153,6 +2153,14 @@ fn collect(
     fixture: &mut Fixture,
     cursor: Option<tgrep_core::managed::CollectionCursor>,
 ) -> tgrep_core::managed::CollectionProgress {
+    collect_protecting(fixture, cursor, &[])
+}
+
+fn collect_protecting(
+    fixture: &mut Fixture,
+    cursor: Option<tgrep_core::managed::CollectionCursor>,
+    protect: &[PathBuf],
+) -> tgrep_core::managed::CollectionProgress {
     use tgrep_core::managed::{CollectionBounds, CollectionRequest};
     let policy = fixture.namespace.policy().unwrap();
     let request = CollectionRequest {
@@ -2160,6 +2168,7 @@ fn collect(
         allocation_version: fixture.namespace.allocation().unwrap().version,
         bounds: CollectionBounds::from_policy(&policy.policy.collection),
         cursor,
+        protect: protect.to_vec(),
     };
     fixture.sequence += 1;
     let operation = fixture
@@ -2286,6 +2295,113 @@ fn checkpoint_withdrawal_precedes_generation_collection_without_stopping_readers
         fixture.namespace.object(&generation_id).unwrap().state,
         ObjectState::Removed
     );
+}
+
+#[test]
+fn collection_keeps_what_a_protected_root_would_reattach_to() {
+    use tgrep_core::managed::{CollectionProgress, Id, ObjectState};
+    fn protected(progress: &CollectionProgress, object: &Id) -> bool {
+        progress.details.iter().any(|skip| {
+            skip.object == *object && skip.reasons.iter().any(|r| r == "protected-for-attach")
+        })
+    }
+    let mut fixture = Fixture::new();
+    let manager = fixture.manager();
+    let attached = fixture.attach(&manager);
+    manager
+        .detach(
+            &fixture.owner.registration().owner,
+            &Token::parse("primary-lease").unwrap(),
+            &attached.id,
+        )
+        .unwrap();
+    manager.drain_released().unwrap();
+    let detached = manager.lookup(&fixture.root).unwrap().unwrap();
+    drop(manager);
+    assert!(!detached.active);
+    let generation = detached.current.unwrap().incarnation.unwrap();
+    let checkpoint = detached.checkpoint.unwrap();
+    let current = fixture.namespace.policy().unwrap();
+    let mut bounded = current.policy;
+    bounded.retention = tgrep_core::managed::policy::Retention::Bounded { target_bytes: 1 };
+    fixture
+        .namespace
+        .update_policy(current.version, bounded)
+        .unwrap();
+    let state = |fixture: &Fixture, id: &Id| fixture.namespace.object(id).unwrap().state;
+    let root = [fixture.root.clone()];
+    let missing = [fixture.temp.path().join("deleted-worktree")];
+
+    // The detached view's checkpoint (and through it the generation) stays
+    // while its root is protected; a deleted protected root protects nothing.
+    let mut cursor = None;
+    let mut skipped = false;
+    for _ in 0..16 {
+        let progress = collect_protecting(&mut fixture, cursor, &root);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        assert_eq!(progress.logical_bytes_reclaimed, 0, "{progress:?}");
+        skipped |= protected(&progress, &checkpoint);
+        cursor = progress.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(skipped);
+    assert_eq!(state(&fixture, &checkpoint), ObjectState::Published);
+    assert_eq!(state(&fixture, &generation), ObjectState::Published);
+
+    // A reader mapping keeps the generation while the unprotected checkpoint
+    // goes, so the generation's own protection is observed next.
+    let permit = fixture.permit(16 * 1024 * 1024);
+    let reader = fixture
+        .namespace
+        .ensure_generation(
+            &fixture.repository,
+            &git(&fixture.root, &["rev-parse", "HEAD"]),
+            IndexingProfile::default(),
+            None,
+            &permit,
+        )
+        .unwrap();
+    assert_eq!(reader.descriptor.incarnation, generation);
+    drop(permit);
+    let mut cursor = None;
+    for _ in 0..16 {
+        let progress = collect_protecting(&mut fixture, cursor, &missing);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        cursor = progress.next;
+        if state(&fixture, &checkpoint) == ObjectState::Removed {
+            break;
+        }
+    }
+    assert_eq!(state(&fixture, &checkpoint), ObjectState::Removed);
+    assert_eq!(state(&fixture, &generation), ObjectState::Published);
+    drop(reader);
+
+    let mut cursor = None;
+    let mut skipped = false;
+    for _ in 0..16 {
+        let progress = collect_protecting(&mut fixture, cursor, &root);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        skipped |= protected(&progress, &generation);
+        cursor = progress.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(skipped);
+    assert_eq!(state(&fixture, &generation), ObjectState::Published);
+
+    let mut cursor = None;
+    for _ in 0..16 {
+        let progress = collect(&mut fixture, cursor);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        cursor = progress.next;
+        if state(&fixture, &generation) == ObjectState::Removed {
+            break;
+        }
+    }
+    assert_eq!(state(&fixture, &generation), ObjectState::Removed);
 }
 
 #[test]
@@ -3285,6 +3401,7 @@ fn generation_retirement_races_rebuild_and_attach_without_aliasing_incarnations(
         allocation_version: 1,
         cursor: None,
         bounds: CollectionBounds::from_policy(&configured.policy.collection),
+        protect: Vec::new(),
     };
     let token = fixture.token("generation-retirement");
     let operation = fixture
@@ -3449,6 +3566,7 @@ fn checkpoint_retirement_races_restore_save_and_predecessor_build_without_partia
         allocation_version: 1,
         cursor: None,
         bounds: CollectionBounds::from_policy(&configured.policy.collection),
+        protect: Vec::new(),
     };
     let token = fixture.token("checkpoint-retirement");
     let operation = fixture
@@ -3926,6 +4044,7 @@ fn unlink_before_credit_is_recovered_once_and_cannot_remove_a_new_incarnation() 
         allocation_version: 1,
         bounds: CollectionBounds::from_policy(&policy.policy.collection),
         cursor: None,
+        protect: Vec::new(),
     };
     let collection_token = fixture.token("collection");
     let operation = fixture

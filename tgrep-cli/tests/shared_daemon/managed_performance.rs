@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BATCHES: usize = 512;
 const MAX_COLLECTION_PASSES: usize = 64;
+/// One collection pass runs in a fixed lane beyond the shared work limits.
+const COLLECTION_LANE_SLOTS: u64 = 1;
+const COLLECTION_LANE_PRIVATE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn number(value: &Value, pointer: &str) -> u64 {
     value
@@ -93,12 +96,14 @@ impl Observations {
                 number(usage, "/reserved_private_bytes")
                     + number(usage, "/memory/unreserved_retained_private_estimate_bytes")
                     <= number(limits, "/private_work_bytes")
-                        .min(number(allocation, "/private_work_bytes")),
+                        .min(number(allocation, "/private_work_bytes"))
+                        + COLLECTION_LANE_PRIVATE_BYTES,
                 "{status}"
             );
             assert!(
                 number(usage, "/reserved_slots")
-                    <= number(limits, "/workers").min(number(allocation, "/work_slots")),
+                    <= number(limits, "/workers").min(number(allocation, "/work_slots"))
+                        + COLLECTION_LANE_SLOTS,
                 "{status}"
             );
             assert!(

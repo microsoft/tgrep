@@ -1896,7 +1896,10 @@ arrived before or after the backlog. Durable acceptance likewise admits
 collection passes beyond them, one running and one waiting, so a full backlog
 cannot shut out the pass that frees storage. The same two pending passes may
 also exceed `work.max_receipts`, so retained receipts that fill the table do
-not block collection either. Foreground covers attachment,
+not block collection either. The daemon holds a reader on the receipt of every
+queued or running job, and those readers are bounded by `work.max_receipts`
+plus the same two entries, so jobs that fill the receipt limit cannot keep an
+admitted pass from being queued. Foreground covers attachment,
 migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving

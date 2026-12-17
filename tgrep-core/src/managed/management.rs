@@ -76,7 +76,11 @@ pub enum MetadataMutation {
 
 impl Namespace {
     pub fn hold_operation(&self, id: &Id) -> Result<OperationReadGuard> {
-        let limit = self.policy()?.policy.work.max_receipts as usize;
+        // The bound matches the catalog's, so every admitted receipt can be
+        // held. Other work holds at most `max_receipts` of them, which leaves
+        // the collection reserve to collection.
+        let limit = (u64::from(self.policy()?.policy.work.max_receipts)
+            + super::catalog::COLLECTION_RESERVE) as usize;
         let mut readers = self
             .operation_readers
             .lock()

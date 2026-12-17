@@ -733,6 +733,66 @@ mod tests {
     }
 
     #[test]
+    fn a_collection_pass_runs_while_builds_hold_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.workers = 1;
+        policy.work.queue_items = 1;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        // The daemon holds the receipt of every queued or running job.
+        let builds: Vec<_> = ["build-0", "build-1"]
+            .into_iter()
+            .map(|token| {
+                let build = namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                namespace.hold_operation(&build.id).unwrap()
+            })
+            .collect();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let collections: Vec<_> = ["collection-0", "collection-1"]
+            .into_iter()
+            .map(|token| {
+                namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "collection",
+                        serde_json::to_value(&request).unwrap(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let queued: Vec<_> = collections
+            .iter()
+            .map(|collection| namespace.hold_operation(&collection.id).unwrap())
+            .collect();
+        let progress = namespace
+            .collect_pass(&collections[0].id, &request)
+            .unwrap();
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        // The reserve is bounded like the catalog's.
+        let Err(error) = namespace.hold_operation(&Id::new().unwrap()) else {
+            panic!("a fifth receipt reader was held");
+        };
+        assert_eq!(error.reason_code, "operation-reader-limit", "{error:?}");
+        drop((builds, queued));
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

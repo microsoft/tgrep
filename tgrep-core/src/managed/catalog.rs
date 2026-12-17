@@ -1527,7 +1527,12 @@ impl Namespace {
                 "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
                 [], |row| unsigned(row, 0),
             )?;
-            if queued >= u64::from(limits.queue_items) + u64::from(limits.workers) {
+            // Collection also has its own worker and queue entry, so a full
+            // backlog of other work cannot keep it from being accepted.
+            let capacity = u64::from(limits.queue_items)
+                + u64::from(limits.workers)
+                + u64::from(kind == "collection");
+            if queued >= capacity {
                 return Err(Error::pressure("operation-queue-limit"));
             }
             let operation = OperationRecord {

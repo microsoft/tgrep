@@ -682,6 +682,27 @@ mod tests {
     }
 
     #[test]
+    fn collection_keeps_a_reserved_entry_in_a_full_operation_queue() {
+        let (_temp, namespace, _object, _path) = authenticated_fixture(b"queue");
+        let accept = |token: &str, kind: &str| {
+            namespace.accept_system_operation(
+                Token::parse(token).unwrap(),
+                kind,
+                serde_json::json!({}),
+            )
+        };
+        let work = namespace.policy().unwrap().policy.work;
+        for sequence in 0..work.queue_items + work.workers {
+            accept(&format!("build-{sequence}"), "build").unwrap();
+        }
+        let full = accept("build-overflow", "build").unwrap_err();
+        assert_eq!(full.reason_code, "operation-queue-limit", "{full:?}");
+        accept("collection", "collection").unwrap();
+        let second = accept("collection-overflow", "collection").unwrap_err();
+        assert_eq!(second.reason_code, "operation-queue-limit", "{second:?}");
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);
@@ -3237,7 +3258,21 @@ impl Namespace {
         if request.protect.len() > MAX_PROTECTED_ROOTS {
             return Err(Error::invalid("collection protects too many roots"));
         }
-        let protected = super::views::reusable_objects(self, &request.protect)?;
+        let budget = Duration::from_millis(request.bounds.max_duration_ms);
+        // Resolving protected roots touches the filesystem, so it counts
+        // against the pass budget and stops on cancellation. It runs before
+        // the verifier lock and reservation so neither is held across it.
+        // Waiting for the reservation itself is not charged to the pass.
+        let resolving = Instant::now();
+        let resolution_deadline = resolving
+            .checked_add(budget)
+            .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
+        let mut cancelled = false;
+        let protected = super::views::reusable_objects(self, &request.protect, || {
+            cancelled = self.operation(operation)?.cancelled;
+            Ok(!cancelled && Instant::now() < resolution_deadline)
+        })?;
+        let resolution = resolving.elapsed();
         let mut verification = self.active_verification()?;
         let permit = self.reserve(
             operation,
@@ -3256,7 +3291,7 @@ impl Namespace {
         )?;
         let start = Instant::now();
         let deadline = start
-            .checked_add(Duration::from_millis(request.bounds.max_duration_ms))
+            .checked_add(budget.saturating_sub(resolution))
             .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
         let mut cursor = request.cursor.clone().unwrap_or_default();
         let mut progress: CollectionProgress = if prior
@@ -3271,6 +3306,7 @@ impl Namespace {
         if let Some(next) = &progress.next {
             cursor = next.clone();
         }
+        progress.cancelled |= cancelled;
         let revision =
             self.read(|connection| {
                 Ok(connection.query_row(
@@ -3286,7 +3322,9 @@ impl Namespace {
         }
         cursor.through_use.get_or_insert(revision);
         let mut complete = false;
-        while Instant::now() < deadline
+        // An interrupted resolution leaves the cursor where it was.
+        while let Some(protected) = &protected
+            && Instant::now() < deadline
             && progress.examined < request.bounds.max_examined
             && progress.removed < request.bounds.max_removed
             && progress.pages < request.bounds.max_pages
@@ -3354,7 +3392,7 @@ impl Namespace {
                 &id,
                 &mut super::verification::Pass {
                     request,
-                    protected: &protected,
+                    protected,
                     progress: &mut progress,
                     permit: &permit,
                     deadline,
@@ -3453,12 +3491,12 @@ impl Namespace {
                 .as_ref()
                 .is_some_and(|context| cursor.current.as_ref() == Some(context.object()));
         progress.next = if complete { None } else { Some(cursor) };
+        let elapsed = start.elapsed() + resolution;
         progress.elapsed_nanos = Some(
-            u64::try_from(start.elapsed().as_nanos())
+            u64::try_from(elapsed.as_nanos())
                 .map_err(|_| Error::corrupt("collection duration overflow"))?,
         );
-        progress.elapsed_budget_exceeded =
-            Some(start.elapsed() > Duration::from_millis(request.bounds.max_duration_ms));
+        progress.elapsed_budget_exceeded = Some(elapsed > budget);
         if progress.cancelled && owned {
             verification.context.take();
         }

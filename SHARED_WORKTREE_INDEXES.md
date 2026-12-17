@@ -1811,14 +1811,20 @@ selected object's members without spending its only page selecting it again.
 A request may also carry `"protect": ["<absolute worktree root>", ...]`, at most
 64 roots. Daemons that accept it advertise the `collection-protect` capability;
 older daemons reject the unknown field. The pass then skips the published
-generation and checkpoint that each root's view would reattach to, with skip
-reason `protected-for-attach`, even when bounded retention would evict them as a
-reuse cache. A coordinator admitting a detached worktree passes its root, so the
-pass that frees room for it does not delete the index it is about to reuse and
-force a full rebuild. The hint is advisory and stored nowhere: a root that no
-longer exists or has no view protects nothing, retired objects stay retired,
-and the next request without the root makes them collectable again. A pass
-that finds only protected objects frees nothing. Previews ignore the hint.
+generation that each root's view would reattach to by key, for both its
+current pin and any pending attach, with skip reason `protected-for-attach`,
+even when bounded retention would evict it as a reuse cache. A generation
+rebuilt under the same key is protected as well. Checkpoints are not protected,
+because a fresh attach starts without one. A coordinator admitting a detached
+worktree passes its root, so the pass that frees room for it does not delete
+the index it is about to reuse and force a full rebuild. The hint is advisory
+and stored nowhere: a root that no longer exists, is not a directory or has no
+view protects nothing, retired objects stay retired, and the next request
+without the root makes them collectable again. Resolving the roots counts
+against the pass's `max_duration_ms` and stops on cancellation, before the pass
+takes the verifier or its reservation; a pass that cannot resolve them in time
+examines nothing, leaves its cursor in place and reports itself incomplete. A
+pass that finds only protected objects frees nothing. Previews ignore the hint.
 
 The managed daemon schedules background recovery and collection traversals
 with an exponential backoff (base `retry_ms`, up to 64x). A pass that reclaims
@@ -1881,15 +1887,18 @@ waits; the continuation still starts on the first 100 ms tick after it falls
 due. This trades a bounded scheduling lag for less catalog I/O competing with
 running reconciliation.
 
-Accepted work waits in one queue of at most `work.queue_items` jobs, served by
-`work.workers` shared workers and one more worker that runs only maintenance
-jobs, in three classes. Foreground covers attachment, migration, refresh,
-metadata mutations, owner-requested adaptive advancement
-and reconciliation of a view that is not ready. Maintenance covers collection
-passes. Background covers serving verification and automatic advancement of
-ready views. A free worker runs the job whose queue time plus class delay is
-earliest. The delay is zero for foreground work, at most 5 seconds for maintenance
-and at most 10 minutes for background work. Each delay is also capped at one
+Accepted work waits in one queue of at most `work.queue_items` jobs, in three
+classes; a collection pass may take one entry beyond that, both in the queue and
+in durable acceptance, so a full backlog cannot shut out the pass that frees
+storage. Foreground covers attachment, migration, refresh, metadata mutations,
+owner-requested adaptive advancement and reconciliation of a view that is not
+ready. Maintenance covers collection passes. Background covers serving
+verification and automatic advancement of ready views. `work.workers` shared
+workers run foreground and background jobs; one more worker runs only
+maintenance jobs, so collection passes never run concurrently and never take a
+shared worker. A free shared worker runs the job whose queue time plus class
+delay is earliest. The delay is zero for foreground and maintenance work and at
+most 10 minutes for background work. Each delay is also capped at one
 quarter of the operation's remaining lifetime when enqueued, accounting for time
 since durable acceptance. For example, a fresh operation with a 120-second
 timeout yields to newer foreground jobs for at most 30 seconds, leaving execution

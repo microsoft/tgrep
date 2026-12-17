@@ -276,31 +276,55 @@ fn view_at_root(
         .transpose()
 }
 
-/// The objects that attaching each root again would reuse: its view's current
-/// generation and checkpoint. A detached view keeps both in its record after
-/// it drops its references, so they stay reusable until collection removes
-/// them. A root that no longer exists, or has no view, contributes nothing.
-pub(crate) fn reusable_objects(namespace: &Namespace, roots: &[PathBuf]) -> Result<BTreeSet<Id>> {
+/// The published generations that attaching each root again would reuse by
+/// key: its view's current generation and the one a pending attach targets. A
+/// detached view keeps both pins in its record after it drops its references,
+/// so a generation stays reusable until collection removes it. Checkpoints are
+/// not protected because a fresh attach starts without one. A root that does
+/// not exist, is not a directory or has no view contributes nothing. `proceed`
+/// runs before each root resolves; once it returns false, nothing is protected.
+pub(crate) fn reusable_objects(
+    namespace: &Namespace,
+    roots: &[PathBuf],
+    mut proceed: impl FnMut() -> Result<bool>,
+) -> Result<Option<BTreeSet<Id>>> {
+    if roots.iter().any(|root| !root.is_absolute()) {
+        return Err(Error::invalid("protected roots must be absolute"));
+    }
     let mut natives = Vec::with_capacity(roots.len());
     for root in roots {
-        if !root.is_absolute() {
-            return Err(Error::invalid("protected roots must be absolute"));
+        if !proceed()? {
+            return Ok(None);
         }
         match std::fs::canonicalize(root) {
             Ok(root) => natives.push(NativePath::from_path(&root)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
             Err(error) => return Err(error.into()),
         }
     }
     namespace.read(|connection| {
         let mut objects = BTreeSet::new();
         for root in &natives {
-            if let Some(view) = view_at_root(connection, root)? {
-                objects.extend(view.current.and_then(|pin| pin.incarnation));
-                objects.extend(view.checkpoint);
+            let Some(view) = view_at_root(connection, root)? else {
+                continue;
+            };
+            let keys = view.current.map(|pin| pin.key).into_iter();
+            for key in keys.chain(view.pending.map(|pin| pin.key)) {
+                let id: Option<String> = connection
+                    .query_row(
+                        "SELECT id FROM objects WHERE kind='generation' AND logical_key=?1 AND state='published'",
+                        [text(&key)?],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                objects.extend(id.map(Id::parse).transpose()?);
             }
         }
-        Ok(objects)
+        Ok(Some(objects))
     })
 }
 

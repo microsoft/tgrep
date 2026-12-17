@@ -2297,14 +2297,66 @@ fn checkpoint_withdrawal_precedes_generation_collection_without_stopping_readers
     );
 }
 
+fn protected_for_attach(
+    progress: &tgrep_core::managed::CollectionProgress,
+    object: &tgrep_core::managed::Id,
+) -> bool {
+    progress.details.iter().any(|skip| {
+        skip.object == *object && skip.reasons.iter().any(|r| r == "protected-for-attach")
+    })
+}
+
+fn bound_retention(fixture: &Fixture) {
+    let current = fixture.namespace.policy().unwrap();
+    let mut bounded = current.policy;
+    bounded.retention = tgrep_core::managed::policy::Retention::Bounded { target_bytes: 1 };
+    fixture
+        .namespace
+        .update_policy(current.version, bounded)
+        .unwrap();
+}
+
+/// Runs passes protecting `protect` until `object` is skipped for attach.
+fn collect_until_protected(
+    fixture: &mut Fixture,
+    protect: &[PathBuf],
+    object: &tgrep_core::managed::Id,
+) {
+    let mut cursor = None;
+    for _ in 0..32 {
+        let progress = collect_protecting(fixture, cursor, protect);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        if protected_for_attach(&progress, object) {
+            return;
+        }
+        cursor = progress.next;
+    }
+    panic!("{object:?} was never protected for attach");
+}
+
+/// Runs passes protecting `protect` until `object` is removed.
+fn collect_until_removed(
+    fixture: &mut Fixture,
+    protect: &[PathBuf],
+    object: &tgrep_core::managed::Id,
+) {
+    use tgrep_core::managed::ObjectState;
+    let mut cursor = None;
+    for _ in 0..32 {
+        let progress = collect_protecting(fixture, cursor, protect);
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        assert!(!protected_for_attach(&progress, object), "{progress:?}");
+        if fixture.namespace.object(object).unwrap().state == ObjectState::Removed {
+            return;
+        }
+        cursor = progress.next;
+    }
+    panic!("{object:?} was never removed");
+}
+
 #[test]
 fn collection_keeps_what_a_protected_root_would_reattach_to() {
-    use tgrep_core::managed::{CollectionProgress, Id, ObjectState};
-    fn protected(progress: &CollectionProgress, object: &Id) -> bool {
-        progress.details.iter().any(|skip| {
-            skip.object == *object && skip.reasons.iter().any(|r| r == "protected-for-attach")
-        })
-    }
+    use tgrep_core::managed::{Id, ObjectState};
     let mut fixture = Fixture::new();
     let manager = fixture.manager();
     let attached = fixture.attach(&manager);
@@ -2321,39 +2373,29 @@ fn collection_keeps_what_a_protected_root_would_reattach_to() {
     assert!(!detached.active);
     let generation = detached.current.unwrap().incarnation.unwrap();
     let checkpoint = detached.checkpoint.unwrap();
-    let current = fixture.namespace.policy().unwrap();
-    let mut bounded = current.policy;
-    bounded.retention = tgrep_core::managed::policy::Retention::Bounded { target_bytes: 1 };
-    fixture
-        .namespace
-        .update_policy(current.version, bounded)
-        .unwrap();
+    bound_retention(&fixture);
     let state = |fixture: &Fixture, id: &Id| fixture.namespace.object(id).unwrap().state;
     let root = [fixture.root.clone()];
-    let missing = [fixture.temp.path().join("deleted-worktree")];
+    let file = fixture.temp.path().join("not-a-directory");
+    fs::write(&file, b"").unwrap();
+    let missing = [
+        fixture.temp.path().join("deleted-worktree"),
+        file.join("worktree"),
+    ];
 
-    // The detached view's checkpoint (and through it the generation) stays
-    // while its root is protected; a deleted protected root protects nothing.
-    let mut cursor = None;
-    let mut skipped = false;
-    for _ in 0..16 {
-        let progress = collect_protecting(&mut fixture, cursor, &root);
-        assert_eq!(progress.errors, 0, "{progress:?}");
-        assert_eq!(progress.logical_bytes_reclaimed, 0, "{progress:?}");
-        skipped |= protected(&progress, &checkpoint);
-        cursor = progress.next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(skipped);
-    assert_eq!(state(&fixture, &checkpoint), ObjectState::Published);
+    // A fresh attach starts without a checkpoint, so only the generation it
+    // would reuse by key stays.
+    collect_until_removed(&mut fixture, &root, &checkpoint);
+    collect_until_protected(&mut fixture, &root, &generation);
     assert_eq!(state(&fixture, &generation), ObjectState::Published);
 
-    // A reader mapping keeps the generation while the unprotected checkpoint
-    // goes, so the generation's own protection is observed next.
+    // A deleted root, or one under a regular file, protects nothing.
+    collect_until_removed(&mut fixture, &missing, &generation);
+
+    // A rebuilt generation for the same key is protected even though the
+    // detached view still names the removed incarnation.
     let permit = fixture.permit(16 * 1024 * 1024);
-    let reader = fixture
+    let rebuilt = fixture
         .namespace
         .ensure_generation(
             &fixture.repository,
@@ -2362,46 +2404,56 @@ fn collection_keeps_what_a_protected_root_would_reattach_to() {
             None,
             &permit,
         )
-        .unwrap();
-    assert_eq!(reader.descriptor.incarnation, generation);
+        .unwrap()
+        .descriptor
+        .incarnation;
     drop(permit);
-    let mut cursor = None;
-    for _ in 0..16 {
-        let progress = collect_protecting(&mut fixture, cursor, &missing);
-        assert_eq!(progress.errors, 0, "{progress:?}");
-        cursor = progress.next;
-        if state(&fixture, &checkpoint) == ObjectState::Removed {
-            break;
-        }
-    }
-    assert_eq!(state(&fixture, &checkpoint), ObjectState::Removed);
-    assert_eq!(state(&fixture, &generation), ObjectState::Published);
-    drop(reader);
+    assert_ne!(rebuilt, generation);
+    collect_until_protected(&mut fixture, &root, &rebuilt);
+    assert_eq!(state(&fixture, &rebuilt), ObjectState::Published);
+    collect_until_removed(&mut fixture, &[], &rebuilt);
+}
 
-    let mut cursor = None;
-    let mut skipped = false;
-    for _ in 0..16 {
-        let progress = collect_protecting(&mut fixture, cursor, &root);
-        assert_eq!(progress.errors, 0, "{progress:?}");
-        skipped |= protected(&progress, &generation);
-        cursor = progress.next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(skipped);
-    assert_eq!(state(&fixture, &generation), ObjectState::Published);
-
-    let mut cursor = None;
-    for _ in 0..16 {
-        let progress = collect(&mut fixture, cursor);
-        assert_eq!(progress.errors, 0, "{progress:?}");
-        cursor = progress.next;
-        if state(&fixture, &generation) == ObjectState::Removed {
-            break;
-        }
-    }
-    assert_eq!(state(&fixture, &generation), ObjectState::Removed);
+#[cfg(feature = "managed-test-hooks")]
+#[test]
+fn collection_keeps_the_generation_an_unfinished_attach_targets() {
+    use tgrep_core::managed::OperationState;
+    use tgrep_core::managed::faults::{Action, Point, Specification};
+    let mut fixture = Fixture::new();
+    let manager = fixture.manager();
+    let token = fixture.token("attach");
+    let operation = manager
+        .accept_attach(token, fixture.attach_request())
+        .unwrap();
+    fixture
+        .namespace
+        .install_test_fault(Specification {
+            point: Point::ViewBeforeCommit,
+            operation: Some(operation.id.clone()),
+            skip_hits: 0,
+            action: Action::Error {
+                category: ErrorCategory::Io,
+            },
+        })
+        .unwrap();
+    let failed = manager.execute(&operation.id).unwrap();
+    assert_eq!(failed.state, OperationState::Failed, "{failed:?}");
+    let view = manager.lookup(&fixture.root).unwrap().unwrap();
+    drop(manager);
+    assert!(view.current.is_none(), "{view:?}");
+    let generation = fixture
+        .namespace
+        .find_generation(&view.pending.unwrap().key)
+        .unwrap()
+        .unwrap();
+    bound_retention(&fixture);
+    let root = [fixture.root.clone()];
+    collect_until_protected(&mut fixture, &root, &generation);
+    assert_eq!(
+        fixture.namespace.object(&generation).unwrap().state,
+        tgrep_core::managed::ObjectState::Published
+    );
+    collect_until_removed(&mut fixture, &[], &generation);
 }
 
 #[test]

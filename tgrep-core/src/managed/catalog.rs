@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -238,6 +238,9 @@ pub struct Namespace {
     pub(super) inventories: super::inventory::Inventories,
     pub(super) observations: Mutex<super::diagnostics::Observations>,
     pub(super) verification: Mutex<Option<super::verification::Verification>>,
+    /// Set while a traversal owns `verification`. Diagnostics, idle checks and
+    /// inventory also lock the cache, but only momentarily.
+    pub(super) verifying: AtomicBool,
     pub(super) controls: Mutex<Weak<super::housekeeping::ControlAccess>>,
     pub(crate) maintenance: Mutex<()>,
     pub(crate) metadata_operations: Mutex<()>,
@@ -469,6 +472,7 @@ impl Namespace {
             inventories: Mutex::new(HashMap::new()),
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
+            verifying: AtomicBool::new(false),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -552,6 +556,7 @@ impl Namespace {
             inventories: Mutex::new(HashMap::new()),
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
+            verifying: AtomicBool::new(false),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -1521,26 +1526,32 @@ impl Namespace {
                 }
             }
             super::work::ensure_admission(transaction)?;
-            let count: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
-            if count >= u64::from(limits.max_receipts) { return Err(Error::pressure("operation-receipt-limit")); }
+            let receipts: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
             let queued: u64 = transaction.query_row(
                 "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
                 [], |row| unsigned(row, 0),
             )?;
             // Collection has its own worker and one reserved queue entry, so up
-            // to two collections never count against other work, and a full
-            // backlog of other work cannot keep collection from being accepted.
+            // to two pending collections count against neither the queue nor
+            // the receipt limit for other work, and neither a full backlog nor
+            // a full receipt table can keep collection from being accepted.
             // Only within those two entries does admission depend on how many
             // pending operations are collections, so only then are records read.
+            let max_receipts = u64::from(limits.max_receipts);
             let shared = u64::from(limits.queue_items) + u64::from(limits.workers);
-            let admitted = queued < shared || (queued < shared + 2 && {
+            let reserve = if (receipts >= max_receipts || queued >= shared) && receipts < max_receipts + 2 && queued < shared + 2 {
                 let collections: u64 = transaction.query_row(
                     "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling') AND json_extract(record,'$.kind')='collection'",
                     [], |row| unsigned(row, 0),
                 )?;
-                queued < shared + (collections + u64::from(kind == "collection")).min(2)
-            });
-            if !admitted {
+                (collections + u64::from(kind == "collection")).min(2)
+            } else {
+                0
+            };
+            if receipts >= max_receipts + reserve {
+                return Err(Error::pressure("operation-receipt-limit"));
+            }
+            if queued >= shared + reserve {
                 return Err(Error::pressure("operation-queue-limit"));
             }
             let operation = OperationRecord {

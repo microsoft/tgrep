@@ -1894,7 +1894,9 @@ classes. One more entry is reserved for a queued collection pass, whether it
 arrived before or after the backlog. Durable acceptance likewise admits
 `work.queue_items` plus `work.workers` other operations and up to two
 collection passes beyond them, one running and one waiting, so a full backlog
-cannot shut out the pass that frees storage. Foreground covers attachment,
+cannot shut out the pass that frees storage. The same two pending passes may
+also exceed `work.max_receipts`, so retained receipts that fill the table do
+not block collection either. Foreground covers attachment,
 migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving
@@ -2001,7 +2003,11 @@ is reported as a skip, not a failed deletion. The continuation retains that
 exact object, including any already credited member removals; it never reports
 the object's removal complete until its remaining control cleanup finishes.
 
-A namespace retains at most one member verification context. A traversal that
+A namespace retains at most one member verification context. Only one traversal
+uses it at a time; a second, such as a `collections.run` request during a
+scheduled pass, fails with retryable Busy `member-verifier-active`. Status
+diagnostics and idle checks only glance at the context, so a traversal that
+arrives during one waits for it instead of failing. A traversal that
 reaches a different object while another traversal's proof is still valid for
 the current versions skips that object with retryable Busy
 `member-verifier-retained` before retiring it, instead of discarding the proof.

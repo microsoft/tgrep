@@ -683,8 +683,19 @@ mod tests {
 
     #[test]
     fn collection_keeps_a_reserved_entry_in_a_full_operation_queue() {
-        for collection_first in [false, true] {
-            let (_temp, namespace, _object, _path) = authenticated_fixture(b"queue");
+        // Bounding receipts at the shared queue makes the receipt limit the
+        // first one reached; it keeps the same reserve.
+        for (collection_first, receipt_bound) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let mut policy = crate::managed::policy::fixture_policy();
+            if receipt_bound {
+                policy.work.max_receipts = policy.work.queue_items + policy.work.workers;
+            }
+            let namespace =
+                Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+            namespace.activate().unwrap();
             let accept = |token: &str, kind: &str| {
                 namespace.accept_system_operation(
                     Token::parse(token).unwrap(),
@@ -692,9 +703,14 @@ mod tests {
                     serde_json::json!({}),
                 )
             };
+            let limit = if receipt_bound {
+                "operation-receipt-limit"
+            } else {
+                "operation-queue-limit"
+            };
             let refused = |token: &str, kind: &str| {
                 let error = accept(token, kind).unwrap_err();
-                assert_eq!(error.reason_code, "operation-queue-limit", "{error:?}");
+                assert_eq!(error.reason_code, limit, "{receipt_bound}: {error:?}");
             };
             let work = namespace.policy().unwrap().policy.work;
             // A collection on the maintenance worker leaves all shared capacity
@@ -1507,6 +1523,51 @@ mod tests {
             assert_eq!(saved.result, Some(serde_json::to_value(&result).unwrap()));
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn a_momentary_verification_observer_delays_rather_than_fails_a_pass() {
+        let (_temp, namespace, _object, _path) = authenticated_fixture(&[b'a'; 8192]);
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("observed-verifier").unwrap(),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+            .unwrap();
+        let result = std::thread::scope(|scope| {
+            // Another traversal makes the slot busy; an observer does not.
+            let owner = namespace.active_verification().unwrap();
+            let competing = namespace.active_verification().err().unwrap();
+            assert_eq!(competing.reason_code, "member-verifier-active");
+            drop(owner);
+            // Diagnostics and idle checks lock the cache like this, briefly.
+            let observer = namespace.verification.lock().unwrap();
+            let worker = scope.spawn(|| namespace.collect_pass(&operation.id, &request));
+            while !namespace
+                .verifying
+                .load(std::sync::atomic::Ordering::Acquire)
+                && !worker.is_finished()
+            {
+                std::thread::yield_now();
+            }
+            drop(observer);
+            worker.join().unwrap()
+        });
+        let result = result.unwrap();
+        assert_eq!(result.errors, 0, "{result:?}");
+        assert_eq!(
+            namespace.operation(&operation.id).unwrap().state,
+            OperationState::Completed
+        );
     }
 
     #[test]

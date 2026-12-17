@@ -227,15 +227,18 @@ impl Namespace {
     }
 
     pub fn acknowledge_system_operations(&self, protected: &[Id]) -> Result<bool> {
+        // A finished receipt that still protects preparation or a reference.
+        const REFERENCED: &str = "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_id=operations.id))";
         let keep = self.policy()?.policy.work.page_objects.max(1);
-        let through = self.read(|connection| {
-            let mut through = connection
+        let (through, finished) = self.read(|connection| {
+            let retained = connection
                 .query_row(
                     "SELECT coalesce(max(sequence),0) FROM operations WHERE scope=?1",
                     [self.instance().as_str()],
                     |row| unsigned(row, 0),
                 )?
                 .saturating_sub(u64::from(keep));
+            let mut through = retained;
             for id in protected {
                 let sequence: Option<u64> = connection
                     .query_row(
@@ -248,11 +251,54 @@ impl Namespace {
                     through = through.min(sequence.saturating_sub(1));
                 }
             }
-            Ok(through)
+            let mut statement = connection.prepare(&format!(
+                "SELECT id, sequence FROM operations WHERE scope=?1 AND sequence<=?2 AND state IN ('completed','cancelled','failed') AND NOT {REFERENCED}"
+            ))?;
+            let finished = statement
+                .query_map(
+                    params![self.instance().as_str(), sql_integer(retained)?],
+                    |row| Ok((row.get::<_, String>(0)?, unsigned(row, 1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((through, finished))
         })?;
-        match self.acknowledge_operations(self.instance(), through) {
-            Ok(_) => Ok(true),
-            Err(error) if error.category == super::ErrorCategory::Busy => Ok(false),
+        let acknowledged = match self.acknowledge_operations(self.instance(), through) {
+            Ok(_) => true,
+            Err(error) if error.category == super::ErrorCategory::Busy => false,
+            Err(error) => return Err(error),
+        };
+        // A queued or running job holds the watermark below its own receipt,
+        // so receipts that finish behind a long build or reconciliation would
+        // otherwise fill `work.max_receipts` and refuse all later work,
+        // collection included. They go one at a time, under the checks the
+        // watermark applies; the newest `keep` stay, so sequences still grow.
+        let readers = self
+            .operation_readers
+            .lock()
+            .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
+        let finished: Vec<_> = finished
+            .into_iter()
+            .filter(|(id, sequence)| {
+                (!acknowledged || *sequence > through)
+                    && !protected.iter().any(|protected| protected.as_str() == id)
+                    && !readers.keys().any(|reader| reader.as_str() == id)
+            })
+            .collect();
+        if finished.is_empty() {
+            return Ok(acknowledged);
+        }
+        let pruned = self.transaction(|transaction| {
+            for (id, _) in &finished {
+                transaction.execute(
+                    &format!("DELETE FROM operations WHERE id=?1 AND NOT {REFERENCED}"),
+                    [id],
+                )?;
+            }
+            Ok(())
+        });
+        match pruned {
+            Ok(()) => Ok(acknowledged),
+            Err(error) if error.category == super::ErrorCategory::Busy => Ok(acknowledged),
             Err(error) => Err(error),
         }
     }

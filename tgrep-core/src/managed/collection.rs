@@ -793,6 +793,96 @@ mod tests {
     }
 
     #[test]
+    fn passes_that_finish_beside_a_long_build_do_not_fill_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 1;
+        policy.work.max_receipts = 5;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        // A running build keeps the acknowledgement watermark below its receipt.
+        let build = namespace
+            .accept_system_operation(
+                Token::parse("build").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        // A finished job whose reservation awaits recovery keeps its receipt.
+        let reserved = namespace
+            .accept_system_operation(
+                Token::parse("reserved").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _permit = namespace
+            .reserve(
+                &reserved.id,
+                None,
+                WorkRequest {
+                    allocation_version: request.allocation_version,
+                    staging_bytes: 4096,
+                    private_bytes: 4096,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        namespace
+            .record_operation_result(&reserved.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        let mut read = None;
+        let mut last = None;
+        for pass in 0..5 {
+            let collection = namespace
+                .accept_system_operation(
+                    Token::parse(format!("collection-{pass}")).unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap_or_else(|error| panic!("pass {pass} was refused: {error:?}"));
+            let progress = namespace.collect_pass(&collection.id, &request).unwrap();
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            if read.is_none() {
+                read = Some((
+                    collection.id.clone(),
+                    namespace.hold_operation(&collection.id).unwrap(),
+                ));
+            }
+            // The scheduler protects queued jobs and the pass it has not read.
+            namespace
+                .acknowledge_system_operations(&[build.id.clone(), collection.id.clone()])
+                .unwrap();
+            last = Some(collection.id);
+        }
+        let (read, _reader) = read.unwrap();
+        let last = last.unwrap();
+        namespace
+            .accept_system_operation(
+                Token::parse("build-late").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        namespace
+            .acknowledge_system_operations(&[build.id.clone(), last.clone()])
+            .unwrap();
+        for kept in [&build.id, &reserved.id, &read, &last] {
+            namespace.operation(kept).unwrap();
+        }
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

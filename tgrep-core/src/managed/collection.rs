@@ -1079,6 +1079,97 @@ mod tests {
     }
 
     #[test]
+    fn a_page_a_busy_catalog_kept_from_pruning_is_examined_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 2;
+        policy.work.max_receipts = 64;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap()
+        };
+        let build = accept("build");
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let finished: Vec<_> = (0..4)
+            .map(|index| {
+                let operation = accept(&format!("finished-{index}"));
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                    .unwrap();
+                operation.id
+            })
+            .collect();
+        let pruned = |id: &Id| {
+            namespace
+                .operation(id)
+                .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+        };
+        let protected = std::slice::from_ref(&build.id);
+        // The first page holds the running build and the oldest finished
+        // receipt; another writer keeps its deletion from committing.
+        let writer = super::super::catalog::connect(&namespace.directory, false).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!namespace.acknowledge_system_operations(protected).unwrap());
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert!(!pruned(&finished[0]));
+        namespace.acknowledge_system_operations(protected).unwrap();
+        assert!(pruned(&finished[0]));
+        assert!(!pruned(&finished[1]));
+    }
+
+    #[test]
+    fn a_consumed_pass_retires_by_id_only_under_receipt_pressure_without_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 16;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace.accept_system_operation(
+                Token::parse(token).unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+        };
+        let finish = |id: &Id| {
+            namespace
+                .record_operation_result(id, Ok(serde_json::json!({})), false)
+                .unwrap();
+        };
+        let present = |id: &Id| namespace.operation(id).is_ok();
+        // Below the limit the newest receipts stay.
+        let first = accept("pass-0").unwrap();
+        finish(&first.id);
+        assert!(!namespace.retire_system_operation(&first.id).unwrap());
+        assert!(present(&first.id));
+        // This admission reaches the limit, so the consumed pass retires once
+        // nothing reads it, and its continuation is admitted at once.
+        let second = accept("pass-1").unwrap();
+        finish(&second.id);
+        let reader = namespace.hold_operation(&second.id).unwrap();
+        assert!(!namespace.retire_system_operation(&second.id).unwrap());
+        assert!(present(&second.id));
+        drop(reader);
+        assert!(namespace.retire_system_operation(&second.id).unwrap());
+        assert!(!present(&second.id));
+        let third = accept("pass-2").unwrap();
+        // A pass that has not finished stays.
+        assert!(!namespace.retire_system_operation(&third.id).unwrap());
+        assert!(present(&third.id));
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

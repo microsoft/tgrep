@@ -3187,23 +3187,36 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                                 collection_state = serde_json::to_value(previous.state)?;
                                 collection = Some(id);
                             }
-                            Ok(previous) => match previous.result.map(serde_json::from_value::<CollectionProgress>) {
-                                Some(Ok(progress)) => {
-                                    collection_cursor = collection_pass_completed(
-                                        progress, Instant::now(), &mut collection_schedule,
-                                        &mut collection_changes, &mut collection_requested,
-                                    );
+                            // The worker leaves the registry just after its
+                            // job returns, so the finished pass is consumed
+                            // on a later tick, once nothing holds its receipt.
+                            Ok(previous) if scheduler.queued.lock().map_err(|_| Error::corrupt("job registry poisoned"))?.contains_key(&id) => {
+                                collection_state = serde_json::to_value(previous.state)?;
+                                collection = Some(id);
+                            }
+                            Ok(previous) => {
+                                match previous.result.map(serde_json::from_value::<CollectionProgress>) {
+                                    Some(Ok(progress)) => {
+                                        collection_cursor = collection_pass_completed(
+                                            progress, Instant::now(), &mut collection_schedule,
+                                            &mut collection_changes, &mut collection_requested,
+                                        );
+                                    }
+                                    Some(Err(error)) => {
+                                        collection_cursor = None;
+                                        collection_schedule.completed(Instant::now(), false, false);
+                                        failures.record("collection", error.into());
+                                    }
+                                    None => {
+                                        collection_schedule.completed(Instant::now(), false, false);
+                                        if let Some(error) = previous.error { tgrep_core::diagnostic!("managed collection failed: {error}"); }
+                                    }
                                 }
-                                Some(Err(error)) => {
-                                    collection_cursor = None;
-                                    collection_schedule.completed(Instant::now(), false, false);
-                                    failures.record("collection", error.into());
-                                }
-                                None => {
-                                    collection_schedule.completed(Instant::now(), false, false);
-                                    if let Some(error) = previous.error { tgrep_core::diagnostic!("managed collection failed: {error}"); }
-                                }
-                            },
+                                // At the receipt limit, the consumed pass would
+                                // otherwise refuse its continuation's admission
+                                // until the paged scan reached it.
+                                failures.check("acknowledge", scheduler.namespace.retire_system_operation(&id).map(|_| ()).map_err(Into::into));
+                            }
                         }
                     }
                     let collection_queued = match &collection {
@@ -3270,9 +3283,10 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                         "initializing":false,"tick_ms":SCHEDULER_TICK.as_millis(),"idle_tick_ms":SCHEDULER_IDLE_TICK.as_millis(),"maximum_backoff_multiplier":64,
                         "automatic_collection_enabled":enabled,"pressure":pressure,
                         "recovery_continuation":recovery.is_some(),"collection_continuation":collection_cursor.is_some(),
-                        // In flight spans acceptance to completion, including
-                        // time queued. collection_running means a worker is
-                        // executing a pass, as maintenance in_flight counts.
+                        // In flight spans acceptance until the worker releases
+                        // the finished pass, including time queued.
+                        // collection_running means a worker is executing a
+                        // pass, as maintenance in_flight counts.
                         "collection_in_flight":collection.is_some(),
                         "collection_operation_state":collection_state,
                         "collection_queued":collection_queued,

@@ -1910,12 +1910,18 @@ scheduler tick examines at most `work.page_objects` of them, resuming where
 the previous tick stopped and starting over once it reaches the end, so
 receipts still being read count against a page instead of being examined
 again on every tick; only a tick that retires a full page keeps the scheduler
-at its 100 ms tick. Once an admission finds the receipt table within one
-receipt of `work.max_receipts`, every finished internal receipt is eligible,
-including the newest `work.page_objects` and a scheduled pass's receipt once
-the scheduler has read its result, so neither finished builds and
-reconciliations nor consecutive passes fill the limit themselves. Admission
-records that state, so idle ticks do not count receipts.
+at its 100 ms tick, and a page that a busy catalog kept from being deleted is
+examined again on the next tick. Once an admission finds the receipt table
+within one receipt of `work.max_receipts`, every finished internal receipt is
+eligible, including the newest `work.page_objects` and a scheduled pass's
+receipt once the scheduler has read its result, so neither finished builds and
+reconciliations nor consecutive passes fill the limit themselves. In that
+state the scheduler also deletes the pass it has just read by its ID, in the
+same tick and before it admits the next pass, so a full table does not hold
+back the continuation until the scan reaches it; a reader, a reference or a
+busy catalog leaves that receipt to the scan. The scheduler reads a finished
+pass only once its worker has released it. Admission records that state, so
+idle ticks do not count receipts.
 Foreground covers attachment, migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving
@@ -1948,9 +1954,10 @@ with their `class` and `elapsed_ms`. `views.status` and ordinary `status`
 report each accepted operation of the view in `queued_work` as `running`,
 `queued` (with its `class` and `wait_ms`) or `accepted` when it is not queued
 in this process. `scheduler.collection_in_flight` spans a collection pass from
-acceptance to completion, `collection_queued` means it is queued or running in
-this process, and `collection_running` means a worker is executing it, which is
-what maintenance `collection.in_flight` counts.
+acceptance until its worker releases the finished pass, `collection_queued`
+means it is queued or running in this process, and `collection_running` means
+a worker is executing it, which is what maintenance `collection.in_flight`
+counts.
 
 Collection is what frees storage, so it has its own admission lane: one work
 slot and 2 MiB of private work memory beyond the policy and allocation limits.

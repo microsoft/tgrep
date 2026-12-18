@@ -51,6 +51,15 @@ pub fn remove_control_file(path: &std::path::Path, identity: &super::FileIdentit
     super::storage::Directory::open(parent)?.remove_file(name, identity)
 }
 
+/// SQL condition for a finished receipt that still protects preparation or a
+/// reference, which neither system receipt path may delete.
+fn referenced_operation() -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
+        super::OPERATION_REFERENCE_KINDS
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     tag = "method",
@@ -233,11 +242,7 @@ impl Namespace {
     /// for finished receipts the watermark cannot reach. Returns whether either
     /// path filled its page, so more may remain.
     pub fn acknowledge_system_operations(&self, protected: &[Id]) -> Result<bool> {
-        // A finished receipt that still protects preparation or a reference.
-        let referenced = format!(
-            "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
-            super::OPERATION_REFERENCE_KINDS
-        );
+        let referenced = referenced_operation();
         let keep = self.policy()?.policy.work.page_objects.max(1);
         let pressure = self.receipt_pressure.load(Ordering::Relaxed);
         let (floor, retained, through, capped) = self.read(|connection| {
@@ -335,10 +340,12 @@ impl Namespace {
             }
             Ok((examined, last, finished))
         })?;
-        // A short page reached the end, so the next call starts over.
-        self.system_prune_cursor
-            .store(if examined < keep { 0 } else { last }, Ordering::Relaxed);
+        // A short page reached the end, so the next call starts over. The
+        // cursor moves only once the page's deletions commit, so a page a busy
+        // catalog refused is examined again.
+        let next = if examined < keep { 0 } else { last };
         if finished.is_empty() {
+            self.system_prune_cursor.store(next, Ordering::Relaxed);
             return Ok(more);
         }
         let pruned = self.transaction(|transaction| {
@@ -352,8 +359,47 @@ impl Namespace {
             Ok(deleted)
         });
         match pruned {
-            Ok(deleted) => Ok(more || deleted == keep as usize),
+            Ok(deleted) => {
+                self.system_prune_cursor.store(next, Ordering::Relaxed);
+                Ok(more || deleted == keep as usize)
+            }
             Err(error) if error.category == super::ErrorCategory::Busy => Ok(more),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Under receipt pressure, retires one finished internal receipt as soon
+    /// as nothing reads it, so the scheduler can retire a pass it has consumed
+    /// before admitting the next; otherwise the paged scan would reach it only
+    /// after visiting every older receipt. Without pressure the newest page
+    /// stays, as in `acknowledge_system_operations`. A reader, a reference or
+    /// a busy catalog leaves the receipt to that scan. Returns whether the
+    /// receipt was deleted.
+    pub fn retire_system_operation(&self, id: &Id) -> Result<bool> {
+        if !self.receipt_pressure.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // Held through the deletion, so no read can start on the receipt.
+        let readers = self
+            .operation_readers
+            .lock()
+            .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
+        if readers.contains_key(id) {
+            return Ok(false);
+        }
+        let retired = self.transaction(|transaction| {
+            Ok(transaction.execute(
+                &format!(
+                    "DELETE FROM operations WHERE id=?1 AND scope=?2 AND state IN ('completed','cancelled','failed') AND NOT {}",
+                    referenced_operation()
+                ),
+                params![id.as_str(), self.instance().as_str()],
+            )?)
+        });
+        drop(readers);
+        match retired {
+            Ok(deleted) => Ok(deleted != 0),
+            Err(error) if error.category == super::ErrorCategory::Busy => Ok(false),
             Err(error) => Err(error),
         }
     }

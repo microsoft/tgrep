@@ -271,6 +271,11 @@ pub enum ReferenceKind {
     Persistent,
 }
 
+/// The reference kinds whose `source_id` is an operation. Naming them lets a
+/// lookup by operation use the `(source_kind, source_id)` index.
+pub(crate) const OPERATION_REFERENCE_KINDS: &str =
+    "'migration','builder','predecessor','attachment'";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationState {

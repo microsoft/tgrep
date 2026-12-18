@@ -12,6 +12,7 @@ use super::{
 use rusqlite::params;
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -33,10 +34,19 @@ pub(super) const MEMORY_BYTES: u64 = super::authentication_native::SETUP_MEMORY
 /// paths that invalidate a proof discard it explicitly.
 pub(super) struct Active<'a> {
     pub(super) context: MutexGuard<'a, Option<Verification>>,
+    owner: &'a AtomicBool,
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.owner.store(false, Ordering::Release);
+    }
 }
 
 pub(super) struct Pass<'a> {
     pub(super) request: &'a CollectionRequest,
+    /// Generation keys the request's protected roots would reuse.
+    pub(super) protected: &'a std::collections::HashSet<crate::generations::GenerationKey>,
     pub(super) progress: &'a mut CollectionProgress,
     pub(super) permit: &'a Arc<WorkPermit>,
     pub(super) deadline: Instant,
@@ -613,14 +623,55 @@ impl Namespace {
     }
 
     pub(super) fn active_verification(&self) -> Result<Active<'_>> {
-        let context = self.verification.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Error::busy("member-verifier-active"),
-            TryLockError::Poisoned(_) => Error::corrupt("member verification cache poisoned"),
-        })?;
-        Ok(Active { context })
+        // Only a traversal or an inventory check makes the slot busy. Other
+        // observers lock the cache only momentarily and without I/O, so a
+        // traversal waits for them instead of failing.
+        if self
+            .verifying
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(Error::busy("member-verifier-active"));
+        }
+        let owner = &self.verifying;
+        let context = match self.verification.lock() {
+            Ok(context) => context,
+            Err(_) => {
+                owner.store(false, Ordering::Release);
+                return Err(Error::corrupt("member verification cache poisoned"));
+            }
+        };
+        Ok(Active { context, owner })
+    }
+
+    /// Claims the slot without waiting, for work that does I/O under the
+    /// cache lock but must not block a traversal behind that I/O.
+    pub(super) fn try_active_verification(&self) -> Result<Option<Active<'_>>> {
+        if self
+            .verifying
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let owner = &self.verifying;
+        match self.verification.try_lock() {
+            Ok(context) => Ok(Some(Active { context, owner })),
+            Err(TryLockError::WouldBlock) => {
+                owner.store(false, Ordering::Release);
+                Ok(None)
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                owner.store(false, Ordering::Release);
+                Err(Error::corrupt("member verification cache poisoned"))
+            }
+        }
     }
 
     pub(super) fn discard_idle_verification(&self, expired_only: bool) -> Result<bool> {
+        if self.verifying.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let mut cache = match self.verification.try_lock() {
             Ok(cache) => cache,
             Err(TryLockError::WouldBlock) => return Ok(false),
@@ -640,16 +691,18 @@ impl Namespace {
 
     pub(super) fn verification_diagnostics(&self) -> Result<serde_json::Value> {
         self.discard_idle_verification(true)?;
+        let active = serde_json::json!({
+            "state": "active",
+            "retained_contexts": super::Measurement::<u32>::Unavailable {
+                reason: "active-verification-owner".into(),
+            },
+        });
+        if self.verifying.load(Ordering::Acquire) {
+            return Ok(active);
+        }
         let cache = match self.verification.try_lock() {
             Ok(cache) => cache,
-            Err(TryLockError::WouldBlock) => {
-                return Ok(serde_json::json!({
-                    "state": "active",
-                    "retained_contexts": super::Measurement::<u32>::Unavailable {
-                        reason: "active-verification-owner".into(),
-                    },
-                }));
-            }
+            Err(TryLockError::WouldBlock) => return Ok(active),
             Err(TryLockError::Poisoned(_)) => {
                 return Err(Error::corrupt("member verification cache poisoned"));
             }

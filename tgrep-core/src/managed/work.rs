@@ -152,6 +152,31 @@ pub(crate) fn ensure_admission(connection: &rusqlite::Connection) -> Result<()> 
     Ok(())
 }
 
+/// Collection is what frees storage, so foreground work holding every shared
+/// slot and all private work memory must not starve it: a long build would
+/// otherwise keep pending deletions charged until it ends. One collection
+/// pass runs in a fixed lane beyond the shared limits, so reservations never
+/// exceed the shared limits plus this lane.
+pub(crate) const COLLECTION_LANE_SLOTS: u64 = 1;
+pub(crate) const COLLECTION_PRIVATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Slots and private bytes of collection reservations charged to the lane
+/// instead of the shared limits.
+pub(crate) fn maintenance_lane(connection: &rusqlite::Connection) -> Result<(u64, u64)> {
+    let (slots, private) = connection.query_row(
+        "SELECT coalesce(sum(r.slots),0),
+                coalesce(sum(json_extract(r.record,'$.request.private_bytes')),0)
+         FROM reservations r JOIN operations o ON o.id=r.operation_id
+         WHERE json_extract(o.record,'$.kind')='collection'",
+        [],
+        |row| Ok((unsigned(row, 0)?, unsigned(row, 1)?)),
+    )?;
+    Ok((
+        slots.min(COLLECTION_LANE_SLOTS),
+        private.min(COLLECTION_PRIVATE_BYTES),
+    ))
+}
+
 fn reserved_usage(
     connection: &rusqlite::Connection,
     metadata: u64,
@@ -443,6 +468,26 @@ impl Namespace {
                     .reserved_private_bytes
                     .checked_add(usage.memory.unreserved_retained_private_estimate_bytes)
                     .ok_or_else(|| Error::pressure("private-account-overflow"))?;
+                // Collection is admitted against the shared limits plus its
+                // lane; other work only against what the lane does not cover.
+                let (used_slots, private, lane_slots, lane_private) = if reclamation {
+                    (
+                        usage.reserved_slots,
+                        private,
+                        COLLECTION_LANE_SLOTS,
+                        COLLECTION_PRIVATE_BYTES,
+                    )
+                } else {
+                    let (slots, bytes) = maintenance_lane(transaction)?;
+                    let shared = usage
+                        .reserved_slots
+                        .checked_sub(slots)
+                        .zip(private.checked_sub(bytes))
+                        .ok_or_else(|| {
+                            Error::corrupt("reservation counters are below their collection lane")
+                        })?;
+                    (shared.0, shared.1, 0, 0)
+                };
                 if let Some(minimum) = private_minimum {
                     let remaining = allocation
                         .private_work_bytes
@@ -501,13 +546,15 @@ impl Namespace {
                         record.request.private_bytes,
                         allocation
                             .private_work_bytes
-                            .min(policy.work.private_work_bytes),
+                            .min(policy.work.private_work_bytes)
+                            .saturating_add(lane_private),
                         "private-work-allocation",
                     ),
                     (
-                        usage.reserved_slots,
+                        used_slots,
                         u64::from(record.request.slots),
-                        u64::from(allocation.work_slots.min(policy.work.workers)),
+                        u64::from(allocation.work_slots.min(policy.work.workers))
+                            .saturating_add(lane_slots),
                         "work-slot-allocation",
                     ),
                 ] {
@@ -637,11 +684,10 @@ impl Namespace {
             )?;
             if pending { return Err(Error::busy("uncompleted-operation-before-watermark")); }
             let referenced: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operations p JOIN objects o
-                 ON json_extract(o.record,'$.operation')=p.id AND o.state='preparing'
-                 WHERE p.scope=?1 AND p.sequence<=?2)
-                 OR EXISTS(SELECT 1 FROM operations p JOIN reservations r ON r.operation_id=p.id
-                 WHERE p.scope=?1 AND p.sequence<=?2)",
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE scope=?1 AND sequence<=?2 AND {})",
+                    super::management::referenced_operation()
+                ),
                 params![scope.as_str(),sql_integer(through)?], |row| row.get(0),
             )?;
             if referenced { return Err(Error::busy("operation-still-protects-preparation")); }
@@ -666,6 +712,17 @@ impl Namespace {
                 |row| row.get(0),
             )?;
             let mut operation: super::OperationRecord = serde_json::from_str(&record)?;
+            // The first terminal outcome wins: recovery may have resolved a
+            // cancelled or expired receipt while its worker was finishing.
+            // An error may still follow a completed receipt's result, which
+            // reports a failure after the commit.
+            if matches!(
+                operation.state,
+                OperationState::Failed | OperationState::Cancelled
+            ) || (result.is_ok() && operation.state == OperationState::Completed)
+            {
+                return Ok(());
+            }
             match result {
                 Ok(result) => {
                     operation.state = OperationState::Completed;

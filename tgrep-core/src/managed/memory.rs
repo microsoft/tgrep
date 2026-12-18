@@ -159,11 +159,23 @@ impl MemoryState {
         limit: u64,
     ) -> Result<u64> {
         let usage = self.usage(connection)?;
-        let reserved: u64 = connection.query_row(
-            "SELECT coalesce(sum(json_extract(record,'$.request.private_bytes')),0) FROM reservations",
-            [], |row| super::catalog::unsigned(row, 0),
+        // Collection's lane is beyond the shared limit, not part of it.
+        let (reserved, lane): (u64, u64) = connection.query_row(
+            "SELECT coalesce(sum(json_extract(r.record,'$.request.private_bytes')),0),
+                    coalesce(sum(CASE WHEN json_extract(o.record,'$.kind')='collection'
+                      THEN json_extract(r.record,'$.request.private_bytes') END),0)
+             FROM reservations r LEFT JOIN operations o ON o.id=r.operation_id",
+            [],
+            |row| {
+                Ok((
+                    super::catalog::unsigned(row, 0)?,
+                    super::catalog::unsigned(row, 1)?,
+                ))
+            },
         )?;
         let used = reserved
+            .checked_sub(lane.min(super::work::COLLECTION_PRIVATE_BYTES))
+            .ok_or_else(|| Error::corrupt("reservation counters are below their collection lane"))?
             .checked_add(usage.unreserved_retained_private_estimate_bytes)
             .ok_or_else(|| Error::pressure("retained-private-allocation"))?;
         limit
@@ -172,11 +184,12 @@ impl MemoryState {
     }
 
     pub(crate) fn usage(&mut self, connection: &Connection) -> Result<MemoryUsage> {
-        let mut statement = connection.prepare("SELECT id FROM reservations LIMIT 65")?;
+        // Shared work slots plus collection's lane.
+        let mut statement = connection.prepare("SELECT id FROM reservations LIMIT 66")?;
         let active = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if active.len() > 64 {
+        if active.len() > 65 {
             return Err(Error::corrupt(
                 "reservation count exceeds the supported work-slot bound",
             ));

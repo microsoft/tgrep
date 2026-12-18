@@ -14,9 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// Pending scheduled collection passes admitted beyond the shared queue and
+/// receipt limits: one runs on the maintenance worker, one waits in its
+/// reserved entry.
+pub(crate) const COLLECTION_RESERVE: u64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE state (
@@ -238,6 +243,15 @@ pub struct Namespace {
     pub(super) inventories: super::inventory::Inventories,
     pub(super) observations: Mutex<super::diagnostics::Observations>,
     pub(super) verification: Mutex<Option<super::verification::Verification>>,
+    /// Set while a traversal or an inventory check owns `verification`.
+    /// Diagnostics and idle checks also lock the cache, but only momentarily
+    /// and without I/O.
+    pub(super) verifying: AtomicBool,
+    /// The last admission found the receipt table at or one short of
+    /// `work.max_receipts`, so finished system receipts retire early.
+    pub(super) receipt_pressure: AtomicBool,
+    /// Where the next scan for finished system receipts resumes.
+    pub(super) system_prune_cursor: AtomicU64,
     pub(super) controls: Mutex<Weak<super::housekeeping::ControlAccess>>,
     pub(crate) maintenance: Mutex<()>,
     pub(crate) metadata_operations: Mutex<()>,
@@ -469,6 +483,9 @@ impl Namespace {
             inventories: Mutex::new(HashMap::new()),
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
+            verifying: AtomicBool::new(false),
+            receipt_pressure: AtomicBool::new(false),
+            system_prune_cursor: AtomicU64::new(0),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -552,6 +569,9 @@ impl Namespace {
             inventories: Mutex::new(HashMap::new()),
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
+            verifying: AtomicBool::new(false),
+            receipt_pressure: AtomicBool::new(false),
+            system_prune_cursor: AtomicU64::new(0),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -1521,13 +1541,43 @@ impl Namespace {
                 }
             }
             super::work::ensure_admission(transaction)?;
-            let count: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
-            if count >= u64::from(limits.max_receipts) { return Err(Error::pressure("operation-receipt-limit")); }
+            let receipts: u64 = transaction.query_row("SELECT count(*) FROM operations", [], |row| unsigned(row, 0))?;
             let queued: u64 = transaction.query_row(
                 "SELECT count(*) FROM operations WHERE state IN ('accepted','preparing','cancelling')",
                 [], |row| unsigned(row, 0),
             )?;
-            if queued >= u64::from(limits.queue_items) + u64::from(limits.workers) {
+            // Scheduled collection has its own worker and one reserved queue
+            // entry, so up to two pending scheduled passes count against
+            // neither the queue nor the receipt limit for other work, and
+            // neither a full backlog nor a full receipt table can keep them
+            // from being accepted. Client and offline collections take the
+            // plain limits: their receipts stay until their owner acknowledges
+            // them, so they must not occupy the scheduler's reserve. Only
+            // within those two entries does admission depend on how many
+            // pending operations are scheduled passes, so only then are
+            // records read.
+            let max_receipts = u64::from(limits.max_receipts);
+            // Read by system acknowledgement instead of counting receipts on
+            // every scheduler tick. It starts false when the namespace loads;
+            // a refusal below rolls back the insert but keeps this, so a full
+            // table is retired before the next attempt. Deletions leave it
+            // set, which only retires receipts early.
+            self.receipt_pressure.store(receipts + 1 >= max_receipts, Ordering::Relaxed);
+            let shared = u64::from(limits.queue_items) + u64::from(limits.workers);
+            let reserve = if (receipts >= max_receipts || queued >= shared) && receipts < max_receipts + COLLECTION_RESERVE && queued < shared + COLLECTION_RESERVE {
+                let collections: u64 = transaction.query_row(
+                    "SELECT count(*) FROM operations WHERE scope=?1 AND state IN ('accepted','preparing','cancelling') AND json_extract(record,'$.kind')='collection'",
+                    [self.instance.as_str()], |row| unsigned(row, 0),
+                )?;
+                let scheduled = kind == "collection" && token.scope == self.instance;
+                (collections + u64::from(scheduled)).min(COLLECTION_RESERVE)
+            } else {
+                0
+            };
+            if receipts >= max_receipts + reserve {
+                return Err(Error::pressure("operation-receipt-limit"));
+            }
+            if queued >= shared + reserve {
                 return Err(Error::pressure("operation-queue-limit"));
             }
             let operation = OperationRecord {

@@ -1808,6 +1808,26 @@ Caller bounds may tighten, not enlarge, policy bounds. Persist the returned
 only to recover that pass's receipt. A one-page pass can resume an already
 selected object's members without spending its only page selecting it again.
 
+A request may also carry `"protect": ["<absolute worktree root>", ...]`, at most
+64 roots. Daemons that accept it advertise the `collection-protect` capability;
+older daemons reject the unknown field. The pass then skips the published
+generation that each root's view would reattach to by key, for both its
+current pin and any pending attach, with skip reason `protected-for-attach`,
+even when bounded retention would evict it as a reuse cache. The pass matches
+generations by key as it examines them, so a generation rebuilt under the same
+key, even while the pass runs, is protected as well. Checkpoints are not
+protected, because a fresh attach starts without one. A coordinator admitting a
+detached worktree passes its root, so the pass that frees room for it does not
+delete the index it is about to reuse and force a full rebuild. The hint is
+advisory and stored nowhere: a root that no longer exists, is not a directory
+or has no view protects nothing, retired objects stay retired, and the next
+request without the root makes them collectable again. Resolving the roots
+counts against the pass's `max_duration_ms` and stops on cancellation, before
+the pass takes the verifier or its reservation; a pass that cannot resolve them
+in time, or is cancelled before it holds its reservation, examines nothing,
+leaves its cursor in place and finishes incomplete or cancelled. A pass that
+finds only protected objects frees nothing. Previews ignore the hint.
+
 The managed daemon schedules background recovery and collection traversals
 with an exponential backoff (base `retry_ms`, up to 64x). A pass that reclaims
 or changes something resets the backoff, and the rest of that traversal
@@ -1869,14 +1889,48 @@ waits; the continuation still starts on the first 100 ms tick after it falls
 due. This trades a bounded scheduling lag for less catalog I/O competing with
 running reconciliation.
 
-Accepted work waits in one queue of at most `work.queue_items` jobs, served by
-`work.workers` workers, in three classes. Foreground covers attachment,
-migration, refresh, metadata mutations, owner-requested adaptive advancement
-and reconciliation of a view that is not ready. Maintenance covers collection
-passes. Background covers serving verification and automatic advancement of
-ready views. A free worker runs the job whose queue time plus class delay is
-earliest. The delay is zero for foreground work, at most 5 seconds for maintenance
-and at most 10 minutes for background work. Each delay is also capped at one
+Accepted work waits in one queue of at most `work.queue_items` jobs, in three
+classes. One more entry is reserved for the scheduler's own collection pass,
+whether it arrived before or after the backlog; owner-requested collection
+takes an ordinary entry. Durable acceptance likewise admits
+`work.queue_items` plus `work.workers` other operations and up to two
+scheduled collection passes beyond them, one running and one waiting, so a
+full backlog cannot shut out the pass that frees storage. The same two pending
+passes may also exceed `work.max_receipts`, so retained receipts that fill the
+table do not block scheduled collection either. Collections an owner requests,
+and offline `collections.run`, take the plain limits: their receipts stay
+until the owner acknowledges them, so they cannot occupy the scheduler's
+reserve. The daemon holds a reader on the receipt of every queued or running
+job, and those readers are bounded by `work.max_receipts` plus the same two
+entries, so jobs that fill the receipt limit cannot keep an admitted pass from
+being queued. Finished internal receipts are pruned past the newest
+`work.page_objects` even while a long build or reconciliation is still
+running, so receipts that finish beside it do not fill the limit. Each
+scheduler tick examines at most `work.page_objects` of them, resuming where
+the previous tick stopped and starting over once it reaches the end, so
+receipts still being read count against a page instead of being examined
+again on every tick; only a tick that retires a full page keeps the scheduler
+at its 100 ms tick, and a page that a busy catalog kept from being deleted is
+examined again on the next tick. Once an admission finds the receipt table
+within one receipt of `work.max_receipts`, every finished internal receipt is
+eligible, including the newest `work.page_objects` and a scheduled pass's
+receipt once the scheduler has read its result, so neither finished builds and
+reconciliations nor consecutive passes fill the limit themselves. In that
+state the scheduler also deletes the pass it has just read by its ID, in the
+same tick and before it admits the next pass, so a full table does not hold
+back the continuation until the scan reaches it; a reader, a reference or a
+busy catalog leaves that receipt to the scan. The scheduler reads a finished
+pass only once its worker has released it. Admission records that state, so
+idle ticks do not count receipts.
+Foreground covers attachment, migration, refresh, metadata mutations,
+owner-requested adaptive advancement and reconciliation of a view that is not
+ready. Maintenance covers collection passes. Background covers serving
+verification and automatic advancement of ready views. `work.workers` shared
+workers run foreground and background jobs; one more worker runs only
+maintenance jobs, so collection passes never run concurrently and never take a
+shared worker. A free shared worker runs the job whose queue time plus class
+delay is earliest. The delay is zero for foreground and maintenance work and at
+most 10 minutes for background work. Each delay is also capped at one
 quarter of the operation's remaining lifetime when enqueued, accounting for time
 since durable acceptance. For example, a fresh operation with a 120-second
 timeout yields to newer foreground jobs for at most 30 seconds, leaving execution
@@ -1900,9 +1954,24 @@ with their `class` and `elapsed_ms`. `views.status` and ordinary `status`
 report each accepted operation of the view in `queued_work` as `running`,
 `queued` (with its `class` and `wait_ms`) or `accepted` when it is not queued
 in this process. `scheduler.collection_in_flight` spans a collection pass from
-acceptance to completion, `collection_queued` means it is queued or running in
-this process, and `collection_running` means a worker is executing it, which is
-what maintenance `collection.in_flight` counts.
+acceptance until its worker releases the finished pass, `collection_queued`
+means it is queued or running in this process, and `collection_running` means
+a worker is executing it, which is what maintenance `collection.in_flight`
+counts.
+
+Collection is what frees storage, so it has its own admission lane: one work
+slot and 2 MiB of private work memory beyond the policy and allocation limits.
+A collection pass is admitted while all reservations fit the shared limits
+plus the lane. Every other reservation must fit the shared limits after
+subtracting what the lane covers, and readers may use only the shared private
+memory left by reservations outside the lane. Reservations therefore never
+exceed the shared limits by more than one slot and 2 MiB, and a long build that
+holds every shared slot and all private work memory no longer keeps
+pending-deletion bytes charged until it ends. Together with the maintenance
+worker, a queued pass starts while every shared worker is busy. A pass that
+resumes a retained verification context reserves 2 MiB less the context's
+memory, which stays charged as retained private state; until that context
+expires, it can delay other admissions by up to that amount.
 
 Checkpoints are delta-only, bound to exact namespace, repository, root identity,
 view/version, base key/incarnation/fingerprint and processed epoch. Publication
@@ -1960,7 +2029,14 @@ is reported as a skip, not a failed deletion. The continuation retains that
 exact object, including any already credited member removals; it never reports
 the object's removal complete until its remaining control cleanup finishes.
 
-A namespace retains at most one member verification context. A traversal that
+A namespace retains at most one member verification context. Only one traversal
+uses it at a time; a second, such as a `collections.run` request during a
+scheduled pass, fails with retryable Busy `member-verifier-active`. Status
+diagnostics and idle checks only glance at the context, so a traversal that
+arrives during one waits for it instead of failing. A read-only inventory
+check that reuses a cached descriptor does file I/O with the context, so it
+claims the context like a traversal and reports retryable Busy if one holds
+it; a traversal never waits behind that I/O. A traversal that
 reaches a different object while another traversal's proof is still valid for
 the current versions skips that object with retryable Busy
 `member-verifier-retained` before retiring it, instead of discarding the proof.

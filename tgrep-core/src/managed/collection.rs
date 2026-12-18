@@ -36,6 +36,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let operation = namespace
             .accept_system_operation(
@@ -166,6 +167,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let mut total = CollectionProgress::default();
         for sequence in 0..16 {
@@ -195,6 +197,7 @@ mod tests {
                 max_pages: 1,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut bytes = 0;
         let mut restarts = 0;
@@ -286,6 +289,7 @@ mod tests {
             allocation_version: namespace.allocation().unwrap().version,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let (mut passes, mut pages, mut verified) = (0_u32, 0_u32, 0_u64);
         while namespace.object(&object.id).unwrap().state != ObjectState::Removed {
@@ -394,6 +398,7 @@ mod tests {
                     &namespace.policy().unwrap().policy.collection,
                 ),
                 cursor: progress.next,
+                protect: Vec::new(),
             },
             "after-control-contention",
         );
@@ -551,31 +556,52 @@ mod tests {
         namespace.verification_diagnostics().unwrap()["verified_prefix_bytes"].clone()
     }
 
+    /// Reserves for a new system operation of `kind`.
+    fn hold(
+        namespace: &Arc<Namespace>,
+        request: &CollectionRequest,
+        token: &str,
+        kind: &str,
+        private_bytes: u64,
+        slots: u32,
+    ) -> Result<Arc<crate::managed::WorkPermit>> {
+        let operation = namespace
+            .accept_system_operation(Token::parse(token).unwrap(), kind, serde_json::json!({}))
+            .unwrap();
+        namespace.reserve(
+            &operation.id,
+            None,
+            WorkRequest {
+                allocation_version: request.allocation_version,
+                staging_bytes: 4096,
+                private_bytes,
+                slots,
+            },
+        )
+    }
+
+    /// Shared private work memory not yet reserved or retained.
+    fn free_shared_private_bytes(namespace: &Namespace) -> u64 {
+        let usage = namespace.work_usage().unwrap();
+        namespace
+            .allocation()
+            .unwrap()
+            .private_work_bytes
+            .min(namespace.policy().unwrap().policy.work.private_work_bytes)
+            - usage.reserved_private_bytes
+            - usage.memory.unreserved_retained_private_estimate_bytes
+    }
+
     #[test]
     fn a_pass_that_cannot_reserve_work_keeps_the_retained_proof() {
         let (_temp, namespace, _object, _path) =
             authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);
         let (request, _) = cached_prefix(&namespace, "prefix");
-        let holder = namespace
-            .accept_system_operation(
-                Token::parse("slot-holder").unwrap(),
-                "build",
-                serde_json::json!({}),
-            )
-            .unwrap();
-        let slots = namespace
-            .reserve(
-                &holder.id,
-                None,
-                WorkRequest {
-                    allocation_version: request.allocation_version,
-                    staging_bytes: 4096,
-                    private_bytes: 4096,
-                    slots: namespace.policy().unwrap().policy.work.workers,
-                },
-            )
-            .unwrap();
+        let workers = namespace.policy().unwrap().policy.work.workers;
+        let lane = hold(&namespace, &request, "lane-holder", "collection", 4096, 1).unwrap();
+        // Another pass in the lane leaves every shared slot to foreground work.
+        let slots = hold(&namespace, &request, "slot-holder", "build", 4096, workers).unwrap();
         let starved = namespace
             .accept_system_operation(
                 Token::parse("starved").unwrap(),
@@ -587,11 +613,798 @@ mod tests {
         assert_eq!(error.reason_code, "work-slot-allocation", "{error:?}");
         assert_eq!(verified_prefix_bytes(&namespace), 4096);
 
+        drop(lane);
         drop(slots);
         let resumed = request_pass(&namespace, &request, "resume");
         assert_eq!(resumed.errors, 0, "{resumed:?}");
         assert_eq!(resumed.verification_restarts, 0, "{resumed:?}");
         assert_eq!(verified_prefix_bytes(&namespace), 8192);
+    }
+
+    #[test]
+    fn a_pass_progresses_while_foreground_work_holds_every_shared_slot_and_byte() {
+        let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
+        retain_proofs_for_a_day(&namespace, None);
+        let (request, _) = cached_prefix(&namespace, "prefix");
+        let workers = namespace.policy().unwrap().policy.work.workers;
+        let build = hold(
+            &namespace,
+            &request,
+            "build",
+            "build",
+            free_shared_private_bytes(&namespace),
+            workers,
+        )
+        .unwrap();
+        let Err(refused) = hold(&namespace, &request, "refused", "build", 4096, 1) else {
+            panic!("a build was admitted past the shared private budget");
+        };
+        assert_eq!(
+            refused.reason_code, "private-work-allocation",
+            "{refused:?}"
+        );
+
+        let pass = request_pass(&namespace, &request, "during-build");
+        assert_eq!(pass.errors, 0, "{pass:?}");
+        assert_eq!(pass.verification_restarts, 0, "{pass:?}");
+        assert_eq!(verified_prefix_bytes(&namespace), 8192);
+        let drained = sweep(&namespace, "drain-during-build");
+        assert_eq!(drained.errors, 0, "{drained:?}");
+        assert_eq!(
+            namespace.object(&object.id).unwrap().state,
+            ObjectState::Removed
+        );
+        drop(build);
+    }
+
+    #[test]
+    fn readers_take_shared_memory_left_while_a_pass_holds_its_lane() {
+        let (_temp, namespace, _object, _path) = authenticated_fixture(b"lane");
+        let request = CollectionRequest {
+            policy_version: namespace.policy().unwrap().version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&namespace.policy().unwrap().policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let shared = free_shared_private_bytes(&namespace) - 128 * 1024;
+        let _build = hold(&namespace, &request, "build", "build", shared, 1).unwrap();
+        let _lane = hold(&namespace, &request, "lane", "collection", 1024 * 1024, 1).unwrap();
+        let reader = namespace.verification_scratch(64 * 1024).unwrap();
+        let Err(error) = namespace.verification_scratch(128 * 1024) else {
+            panic!("a reader was admitted past the shared private budget");
+        };
+        assert_eq!(
+            error.reason_code, "retained-private-allocation",
+            "{error:?}"
+        );
+        drop(reader);
+    }
+
+    #[test]
+    fn collection_keeps_a_reserved_entry_in_a_full_operation_queue() {
+        // Bounding receipts at the shared queue makes the receipt limit the
+        // first one reached; it keeps the same reserve.
+        for (collection_first, receipt_bound) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let mut policy = crate::managed::policy::fixture_policy();
+            if receipt_bound {
+                policy.work.max_receipts = policy.work.queue_items + policy.work.workers;
+            }
+            let namespace =
+                Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+            namespace.activate().unwrap();
+            let accept = |token: &str, kind: &str| {
+                namespace.accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    kind,
+                    serde_json::json!({}),
+                )
+            };
+            let limit = if receipt_bound {
+                "operation-receipt-limit"
+            } else {
+                "operation-queue-limit"
+            };
+            let refused = |token: &str, kind: &str| {
+                let error = accept(token, kind).unwrap_err();
+                assert_eq!(error.reason_code, limit, "{receipt_bound}: {error:?}");
+            };
+            let work = namespace.policy().unwrap().policy.work;
+            // A collection on the maintenance worker leaves all shared capacity
+            // to other work.
+            if collection_first {
+                accept("collection-0", "collection").unwrap();
+            }
+            for sequence in 0..work.queue_items + work.workers {
+                accept(&format!("build-{sequence}"), "build").unwrap();
+            }
+            refused("build-overflow", "build");
+            if !collection_first {
+                accept("collection-0", "collection").unwrap();
+            }
+            // A second collection waits in the reserved entry; a third does not fit.
+            accept("collection-1", "collection").unwrap();
+            refused("collection-2", "collection");
+            refused("build-late", "build");
+        }
+    }
+
+    #[test]
+    fn a_collection_pass_runs_while_builds_hold_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.workers = 1;
+        policy.work.queue_items = 1;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        // The daemon holds the receipt of every queued or running job.
+        let builds: Vec<_> = ["build-0", "build-1"]
+            .into_iter()
+            .map(|token| {
+                let build = namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                namespace.hold_operation(&build.id).unwrap()
+            })
+            .collect();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let collections: Vec<_> = ["collection-0", "collection-1"]
+            .into_iter()
+            .map(|token| {
+                namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "collection",
+                        serde_json::to_value(&request).unwrap(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let queued: Vec<_> = collections
+            .iter()
+            .map(|collection| namespace.hold_operation(&collection.id).unwrap())
+            .collect();
+        let progress = namespace
+            .collect_pass(&collections[0].id, &request)
+            .unwrap();
+        assert_eq!(progress.errors, 0, "{progress:?}");
+        // The reserve is bounded like the catalog's.
+        let Err(error) = namespace.hold_operation(&Id::new().unwrap()) else {
+            panic!("a fifth receipt reader was held");
+        };
+        assert_eq!(error.reason_code, "operation-reader-limit", "{error:?}");
+        drop((builds, queued));
+    }
+
+    #[test]
+    fn scheduled_passes_continue_while_builds_and_client_collections_hold_the_receipt_limit() {
+        use crate::managed::{OperationToken, OwnerGuard};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.workers = 1;
+        policy.work.queue_items = 1;
+        policy.work.max_receipts = 3;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let prepared = namespace.prepare_owner().unwrap();
+        let owner = OwnerGuard::claim(prepared.claim).unwrap();
+        namespace.register_owner(owner.registration()).unwrap();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let client = |sequence: u64| OperationToken {
+            scope: owner.registration().owner.clone(),
+            sequence,
+            token: Token::parse(format!("client-collection-{sequence}")).unwrap(),
+        };
+        let accept_client = |sequence: u64| {
+            namespace.accept_operation(
+                client(sequence),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+        };
+        // A client's finished collection keeps its receipt until the client
+        // acknowledges it.
+        let unacknowledged = accept_client(1).unwrap();
+        namespace
+            .record_operation_result(&unacknowledged.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        // Two held builds fill the shared queue and, with it, the receipt limit.
+        let builds: Vec<_> = ["build-0", "build-1"]
+            .into_iter()
+            .map(|token| {
+                namespace
+                    .accept_system_operation(
+                        Token::parse(token).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let _held: Vec<_> = builds
+            .iter()
+            .map(|build| namespace.hold_operation(&build.id).unwrap())
+            .collect();
+        let protected: Vec<_> = builds.iter().map(|build| build.id.clone()).collect();
+        // Client collections take the plain limits, so they cannot occupy the
+        // scheduler's reserve.
+        let error = accept_client(2).unwrap_err();
+        assert_eq!(error.reason_code, "operation-receipt-limit", "{error:?}");
+        for pass in 0..3 {
+            let collection = namespace
+                .accept_system_operation(
+                    Token::parse(format!("collection-{pass}")).unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap_or_else(|error| panic!("pass {pass} was refused: {error:?}"));
+            let progress = namespace.collect_pass(&collection.id, &request).unwrap();
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            // The scheduler reads a finished pass before it stops protecting it.
+            namespace.operation(&collection.id).unwrap();
+            namespace.acknowledge_system_operations(&protected).unwrap();
+        }
+        let retained = namespace.operation_for_token(&client(1)).unwrap();
+        assert_eq!(
+            retained.map(|operation| operation.id),
+            Some(unacknowledged.id)
+        );
+    }
+
+    #[test]
+    fn passes_that_finish_beside_a_long_build_do_not_fill_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 1;
+        policy.work.max_receipts = 5;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        // A running build keeps the acknowledgement watermark below its receipt.
+        let build = namespace
+            .accept_system_operation(
+                Token::parse("build").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        // A finished job whose reservation awaits recovery keeps its receipt.
+        let reserved = namespace
+            .accept_system_operation(
+                Token::parse("reserved").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _permit = namespace
+            .reserve(
+                &reserved.id,
+                None,
+                WorkRequest {
+                    allocation_version: request.allocation_version,
+                    staging_bytes: 4096,
+                    private_bytes: 4096,
+                    slots: 1,
+                },
+            )
+            .unwrap();
+        namespace
+            .record_operation_result(&reserved.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        // The scheduler acknowledges on every tick, so many times per pass.
+        // With one receipt to a page, eight calls visit each of the at most
+        // seven receipts (the limit plus the collection reserve) once, from
+        // wherever the scan resumes.
+        let acknowledge = |protected: &[Id]| {
+            for _ in 0..8 {
+                namespace.acknowledge_system_operations(protected).unwrap();
+            }
+        };
+        let mut read = None;
+        let mut last = None;
+        for pass in 0..5 {
+            let collection = namespace
+                .accept_system_operation(
+                    Token::parse(format!("collection-{pass}")).unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap_or_else(|error| panic!("pass {pass} was refused: {error:?}"));
+            let progress = namespace.collect_pass(&collection.id, &request).unwrap();
+            assert_eq!(progress.errors, 0, "{progress:?}");
+            if read.is_none() {
+                read = Some((
+                    collection.id.clone(),
+                    namespace.hold_operation(&collection.id).unwrap(),
+                ));
+            }
+            // The scheduler protects queued jobs and the pass it has not read.
+            acknowledge(&[build.id.clone(), collection.id.clone()]);
+            last = Some(collection.id);
+        }
+        let (read, _reader) = read.unwrap();
+        let last = last.unwrap();
+        namespace
+            .accept_system_operation(
+                Token::parse("build-late").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        namespace
+            .acknowledge_system_operations(&[build.id.clone(), last.clone()])
+            .unwrap();
+        for kept in [&build.id, &reserved.id, &read, &last] {
+            namespace.operation(kept).unwrap();
+        }
+    }
+
+    #[test]
+    fn finished_receipts_behind_a_long_build_are_pruned_a_page_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 2;
+        policy.work.max_receipts = 64;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let build = namespace
+            .accept_system_operation(
+                Token::parse("build").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let finished: Vec<_> = (0..9)
+            .map(|index| {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("finished-{index}")).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                    .unwrap();
+                operation.id
+            })
+            .collect();
+        // Held receipts count against a page, and the next call resumes past
+        // them rather than examining them again.
+        let reader = namespace.hold_operation(&finished[0]).unwrap();
+        let protected = [build.id.clone(), finished[1].clone()];
+        let pruned = |ids: &[Id]| {
+            ids.iter()
+                .filter(|id| {
+                    namespace
+                        .operation(id)
+                        .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+                })
+                .count()
+        };
+        // Five are past the newest two; each call examines at most a page and
+        // reports more only when it retired a full one.
+        for (page, expected, full) in [
+            (1, 0, false),
+            (2, 1, false),
+            (3, 3, true),
+            (4, 5, true),
+            (5, 5, false),
+        ] {
+            assert_eq!(
+                namespace.acknowledge_system_operations(&protected).unwrap(),
+                full,
+                "page {page}"
+            );
+            assert_eq!(pruned(&finished), expected, "page {page}");
+        }
+        // The scan starts over once it reaches the end, so receipts released
+        // after it passed them still retire.
+        drop(reader);
+        for _ in 0..2 {
+            namespace
+                .acknowledge_system_operations(std::slice::from_ref(&build.id))
+                .unwrap();
+        }
+        assert_eq!(pruned(&finished), 7);
+        for kept in [&build.id, &finished[7], &finished[8]] {
+            namespace.operation(kept).unwrap();
+        }
+    }
+
+    #[test]
+    fn finished_internal_receipts_retire_early_once_admission_reaches_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 16;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace.accept_system_operation(
+                Token::parse(token).unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+        };
+        // Finished builds and reconciliations are kept a page behind the
+        // newest receipt, which here is more than the limit allows.
+        for token in ["build-0", "build-1"] {
+            let operation = accept(token).unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+        }
+        let error = accept("build-2").unwrap_err();
+        assert_eq!(error.reason_code, "operation-receipt-limit", "{error:?}");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        accept("build-2").unwrap();
+    }
+
+    #[test]
+    fn a_page_a_busy_catalog_kept_from_pruning_is_examined_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 2;
+        policy.work.max_receipts = 64;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap()
+        };
+        let build = accept("build");
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let finished: Vec<_> = (0..4)
+            .map(|index| {
+                let operation = accept(&format!("finished-{index}"));
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                    .unwrap();
+                operation.id
+            })
+            .collect();
+        let pruned = |id: &Id| {
+            namespace
+                .operation(id)
+                .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+        };
+        let protected = std::slice::from_ref(&build.id);
+        // The first page holds the running build and the oldest finished
+        // receipt; another writer keeps its deletion from committing.
+        let writer = super::super::catalog::connect(&namespace.directory, false).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!namespace.acknowledge_system_operations(protected).unwrap());
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert!(!pruned(&finished[0]));
+        namespace.acknowledge_system_operations(protected).unwrap();
+        assert!(pruned(&finished[0]));
+        assert!(!pruned(&finished[1]));
+    }
+
+    #[test]
+    fn a_consumed_pass_retires_by_id_only_under_receipt_pressure_without_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 16;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace.accept_system_operation(
+                Token::parse(token).unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+        };
+        let finish = |id: &Id| {
+            namespace
+                .record_operation_result(id, Ok(serde_json::json!({})), false)
+                .unwrap();
+        };
+        let present = |id: &Id| namespace.operation(id).is_ok();
+        // Below the limit the newest receipts stay.
+        let first = accept("pass-0").unwrap();
+        finish(&first.id);
+        assert!(!namespace.retire_system_operation(&first.id).unwrap());
+        assert!(present(&first.id));
+        // This admission reaches the limit, so the consumed pass retires once
+        // nothing reads it, and its continuation is admitted at once.
+        let second = accept("pass-1").unwrap();
+        finish(&second.id);
+        let reader = namespace.hold_operation(&second.id).unwrap();
+        assert!(!namespace.retire_system_operation(&second.id).unwrap());
+        assert!(present(&second.id));
+        drop(reader);
+        assert!(namespace.retire_system_operation(&second.id).unwrap());
+        assert!(!present(&second.id));
+        let third = accept("pass-2").unwrap();
+        // A pass that has not finished stays.
+        assert!(!namespace.retire_system_operation(&third.id).unwrap());
+        assert!(present(&third.id));
+    }
+
+    #[test]
+    fn a_replayed_finished_receipt_is_held_before_retirement_can_reach_it() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let finished = |token: &str| {
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+            operation.id
+        };
+        // The second admission reaches the limit, so the finished first
+        // receipt retires as soon as nothing reads it.
+        let replayed = finished("legacy-attach");
+        finished("other");
+        let (held, retired) = std::thread::scope(|scope| {
+            let serial = namespace.system_operations.lock().unwrap();
+            let namespace = &namespace;
+            let worker = scope.spawn(move || {
+                namespace.accept_held_system_operation(
+                    Token::parse("legacy-attach").unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+            });
+            // Parked before its replay lookup, the acceptance already owns
+            // the registry every receipt deletion takes.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while namespace.operation_readers.try_lock().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "acceptance did not hold the reader registry through its lookup"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = &replayed;
+            let retirement = scope.spawn(move || namespace.retire_system_operation(id));
+            drop(serial);
+            (worker.join().unwrap(), retirement.join().unwrap())
+        });
+        let (operation, _receipt) = held.unwrap();
+        assert_eq!(operation.id, replayed);
+        assert_eq!(operation.state, OperationState::Completed);
+        assert!(!retired.unwrap());
+        assert!(namespace.operation(&replayed).is_ok());
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_receipts_after_out_of_order_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 3;
+        policy.work.max_receipts = 5;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let finished = |token: &str| {
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+            operation.id
+        };
+        let present = |id: &Id| namespace.operation(id).is_ok();
+        // The fifth admission reaches the limit, and the middle receipts
+        // retire by ID, leaving sequences 1 and 5.
+        let receipts: Vec<_> = (0..5)
+            .map(|index| finished(&format!("pass-{index}")))
+            .collect();
+        for id in &receipts[1..4] {
+            assert!(namespace.retire_system_operation(id).unwrap());
+        }
+        // Admitted below the limit, sequence 6 clears the pressure, and
+        // sequences 1, 5 and 6 are the newest three.
+        let sixth = finished("pass-5");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        for id in [&receipts[0], &receipts[4], &sixth] {
+            assert!(present(id));
+        }
+        // A fourth receipt puts sequence 1 outside them.
+        let seventh = finished("pass-6");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        assert!(!present(&receipts[0]));
+        for id in [&receipts[4], &sixth, &seventh] {
+            assert!(present(id));
+        }
+    }
+
+    #[test]
+    fn acknowledgement_keeps_a_finished_receipt_that_still_holds_a_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let target = payload(&namespace, "target", b"target", ObjectState::Published).0;
+        let migration = namespace
+            .accept_system_operation(
+                Token::parse("migration").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        namespace
+            .record_operation_result(&migration.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        // A migration that failed to clear its reference leaves it behind on
+        // its finished receipt.
+        namespace
+            .transaction(|transaction| {
+                Namespace::add_reference(
+                    transaction,
+                    &Id::new()?,
+                    crate::managed::ReferenceKind::Migration,
+                    migration.id.as_str(),
+                    &target.id,
+                    None,
+                )
+            })
+            .unwrap();
+        let acknowledge =
+            || namespace.acknowledge_operations(&migration.token.scope, migration.token.sequence);
+        let error = acknowledge().unwrap_err();
+        assert_eq!(
+            error.reason_code, "operation-still-protects-preparation",
+            "{error:?}"
+        );
+        assert!(namespace.operation(&migration.id).is_ok());
+        namespace
+            .transaction(|transaction| {
+                transaction.execute(
+                    "DELETE FROM refs WHERE source_id=?1",
+                    [migration.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(acknowledge().unwrap(), migration.token.sequence);
+        assert!(
+            namespace
+                .operation(&migration.id)
+                .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+        );
+    }
+
+    #[test]
+    fn the_receipt_reference_check_finds_preparing_objects_through_the_operation_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        let plan = namespace
+            .read(|connection| {
+                let mut statement = connection.prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM operations WHERE id=?1 AND {}",
+                    crate::managed::management::referenced_operation()
+                ))?;
+                let details = statement
+                    .query_map(["operation"], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(details)
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.starts_with("SEARCH objects USING INDEX objects_operation")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_pass_saving_after_recovery_keeps_the_recovered_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("cancelled-collection").unwrap(),
+                "collection",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        // The pass saw the cancellation while resolving protected roots and
+        // has not reserved yet, so recovery resolves the receipt first.
+        namespace.cancel_operation(&operation.id).unwrap();
+        let recovered = namespace
+            .recover_pass(Some(crate::managed::RecoveryCursor {
+                phase: 4,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(recovered.operations_recovered, 1, "{recovered:?}");
+
+        let mut progress = CollectionProgress {
+            cancelled: true,
+            ..CollectionProgress::default()
+        };
+        let error = namespace
+            .save_collection_progress(&operation.id, &mut progress, true)
+            .unwrap_err();
+        assert_eq!(error.reason_code, "interrupted-operation", "{error:?}");
+        let receipt = namespace.operation(&operation.id).unwrap();
+        assert_eq!(receipt.state, OperationState::Cancelled);
+        assert!(receipt.result.is_none(), "{:?}", receipt.result);
+        assert_eq!(
+            receipt.error.as_ref().unwrap()["reason_code"],
+            "interrupted-operation"
+        );
     }
 
     #[test]
@@ -1140,6 +1953,7 @@ mod tests {
                 max_pages: 4,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut reclaimed = 0;
         let mut removed = 0;
@@ -1346,6 +2160,105 @@ mod tests {
             assert_eq!(saved.state, OperationState::Cancelled);
             assert_eq!(saved.result, Some(serde_json::to_value(&result).unwrap()));
         }
+    }
+
+    #[test]
+    fn a_collection_cancelled_before_it_runs_finishes_cancelled() {
+        // Without protected roots the cancellation is first seen when the
+        // verifier or the reservation is refused; with them, while the roots
+        // resolve.
+        for (protect, verifying) in [(false, false), (false, true), (true, false)] {
+            let original = [b'a'; 8192];
+            let (temp, namespace, _object, path) = authenticated_fixture(&original);
+            let policy = namespace.policy().unwrap();
+            let request = CollectionRequest {
+                policy_version: policy.version,
+                allocation_version: namespace.allocation().unwrap().version,
+                bounds: CollectionBounds::from_policy(&policy.policy.collection),
+                cursor: None,
+                protect: if protect {
+                    vec![temp.path().to_path_buf()]
+                } else {
+                    Vec::new()
+                },
+            };
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse("cancelled-early").unwrap(),
+                    "collection",
+                    serde_json::to_value(&request).unwrap(),
+                )
+                .unwrap();
+            assert!(namespace.cancel_operation(&operation.id).unwrap().cancelled);
+            // Another traversal holds the verifier.
+            let traversal = verifying.then(|| namespace.active_verification().unwrap());
+            let result = namespace.collect_pass(&operation.id, &request).unwrap();
+            drop(traversal);
+            assert!(result.cancelled, "{result:?}");
+            assert_eq!(result.examined, 0, "{result:?}");
+            assert!(!result.verification_context_retained);
+            let saved = namespace.operation(&operation.id).unwrap();
+            assert_eq!(saved.state, OperationState::Cancelled);
+            assert_eq!(saved.result, Some(serde_json::to_value(&result).unwrap()));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn a_momentary_verification_observer_delays_rather_than_fails_a_pass() {
+        let (_temp, namespace, _object, _path) = authenticated_fixture(&[b'a'; 8192]);
+        let policy = namespace.policy().unwrap();
+        let request = CollectionRequest {
+            policy_version: policy.version,
+            allocation_version: namespace.allocation().unwrap().version,
+            bounds: CollectionBounds::from_policy(&policy.policy.collection),
+            cursor: None,
+            protect: Vec::new(),
+        };
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("observed-verifier").unwrap(),
+                "collection",
+                serde_json::to_value(&request).unwrap(),
+            )
+            .unwrap();
+        let result = std::thread::scope(|scope| {
+            // Another traversal makes the slot busy; an observer does not.
+            let owner = namespace.active_verification().unwrap();
+            let competing = namespace.active_verification().err().unwrap();
+            assert_eq!(competing.reason_code, "member-verifier-active");
+            assert!(namespace.try_active_verification().unwrap().is_none());
+            drop(owner);
+            // An inventory check claims the slot like a traversal, so a
+            // traversal fails instead of waiting behind the check's I/O.
+            let inventory = namespace.try_active_verification().unwrap().unwrap();
+            assert!(
+                namespace
+                    .verifying
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            let competing = namespace.active_verification().err().unwrap();
+            assert_eq!(competing.reason_code, "member-verifier-active");
+            drop(inventory);
+            // Diagnostics and idle checks lock the cache like this, briefly.
+            let observer = namespace.verification.lock().unwrap();
+            let worker = scope.spawn(|| namespace.collect_pass(&operation.id, &request));
+            while !namespace
+                .verifying
+                .load(std::sync::atomic::Ordering::Acquire)
+                && !worker.is_finished()
+            {
+                std::thread::yield_now();
+            }
+            drop(observer);
+            worker.join().unwrap()
+        });
+        let result = result.unwrap();
+        assert_eq!(result.errors, 0, "{result:?}");
+        assert_eq!(
+            namespace.operation(&operation.id).unwrap().state,
+            OperationState::Completed
+        );
     }
 
     #[test]
@@ -1941,6 +2854,7 @@ mod tests {
                 max_pages: 1,
             },
             cursor: None,
+            protect: Vec::new(),
         };
         let mut reclaimed = 0;
         let mut removed = 0;
@@ -2722,7 +3636,15 @@ pub struct CollectionRequest {
     pub allocation_version: u64,
     pub bounds: CollectionBounds,
     pub cursor: Option<CollectionCursor>,
+    /// Worktree roots about to be attached. A pass leaves the published
+    /// generation and checkpoint of each root's view in place, because
+    /// reclaiming them only makes that attachment rebuild the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protect: Vec<std::path::PathBuf>,
 }
+
+/// Bounds the roots one collection request may protect.
+const MAX_PROTECTED_ROOTS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3044,6 +3966,10 @@ impl Namespace {
         })
     }
 
+    /// Saves the pass's progress and, when `finished`, its result. The first
+    /// terminal outcome wins: before the pass reserves, recovery may resolve a
+    /// cancelled receipt with an error, which this returns instead of saving.
+    /// The reservation keeps recovery away once the pass holds it.
     fn save_collection_progress(
         &self,
         operation: &Id,
@@ -3057,6 +3983,12 @@ impl Namespace {
                 |row| row.get(0),
             )?;
             let mut record: OperationRecord = serde_json::from_str(&encoded)?;
+            if let Some(error) = record.error {
+                return Err(serde_json::from_value::<Error>(error)?);
+            }
+            if let Some(result) = record.result {
+                return Ok(serde_json::from_value(result)?);
+            }
             let mut next = progress.clone();
             if record.cancelled {
                 next.cancelled = true;
@@ -3137,26 +4069,24 @@ impl Namespace {
             return Err(Error::stale_version(allocation.version));
         }
         request.bounds.validate(&policy.policy.collection)?;
-        let mut verification = self.active_verification()?;
-        let permit = self.reserve(
-            operation,
-            None,
-            super::WorkRequest {
-                allocation_version: allocation.version,
-                staging_bytes: 0,
-                private_bytes: 2 * 1024 * 1024
-                    - if verification.context.is_some() {
-                        super::verification::MEMORY_BYTES
-                    } else {
-                        0
-                    },
-                slots: 1,
-            },
-        )?;
-        let start = Instant::now();
-        let deadline = start
-            .checked_add(Duration::from_millis(request.bounds.max_duration_ms))
+        if request.protect.len() > MAX_PROTECTED_ROOTS {
+            return Err(Error::invalid("collection protects too many roots"));
+        }
+        let budget = Duration::from_millis(request.bounds.max_duration_ms);
+        // Resolving protected roots touches the filesystem, so it counts
+        // against the pass budget and stops on cancellation. It runs before
+        // the verifier lock and reservation so neither is held across it.
+        // Waiting for the reservation itself is not charged to the pass.
+        let resolving = Instant::now();
+        let resolution_deadline = resolving
+            .checked_add(budget)
             .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
+        let mut cancelled = false;
+        let protected = super::views::reusable_generations(self, &request.protect, || {
+            cancelled = self.operation(operation)?.cancelled;
+            Ok(!cancelled && Instant::now() < resolution_deadline)
+        })?;
+        let resolution = resolving.elapsed();
         let mut cursor = request.cursor.clone().unwrap_or_default();
         let mut progress: CollectionProgress = if prior
             .progress
@@ -3170,6 +4100,58 @@ impl Namespace {
         if let Some(next) = &progress.next {
             cursor = next.clone();
         }
+        progress.cancelled |= cancelled;
+        // A pass cancelled or out of budget before it holds the verifier and a
+        // reservation finishes without them and leaves the cursor where it
+        // was, including when resolving the last protected root spent the
+        // budget or saw the cancellation.
+        let unreserved = |mut progress: CollectionProgress, cursor| {
+            progress.next = Some(cursor);
+            progress.elapsed_nanos = Some(
+                u64::try_from(resolution.as_nanos())
+                    .map_err(|_| Error::corrupt("collection duration overflow"))?,
+            );
+            progress.elapsed_budget_exceeded = Some(resolution > budget);
+            progress.verification_context_retained = false;
+            self.save_collection_progress(operation, &mut progress, true)?;
+            Ok(progress)
+        };
+        let Some(protected) = protected.filter(|_| !progress.cancelled && resolution < budget)
+        else {
+            return unreserved(progress, cursor);
+        };
+        let mut verification = match self.active_verification() {
+            Ok(verification) => verification,
+            Err(_) if self.operation(operation)?.cancelled => {
+                return unreserved(progress, cursor);
+            }
+            Err(error) => return Err(error),
+        };
+        let permit = match self.reserve(
+            operation,
+            None,
+            super::WorkRequest {
+                allocation_version: allocation.version,
+                staging_bytes: 0,
+                private_bytes: super::work::COLLECTION_PRIVATE_BYTES
+                    - if verification.context.is_some() {
+                        super::verification::MEMORY_BYTES
+                    } else {
+                        0
+                    },
+                slots: 1,
+            },
+        ) {
+            Ok(permit) => permit,
+            Err(_) if self.operation(operation)?.cancelled => {
+                return unreserved(progress, cursor);
+            }
+            Err(error) => return Err(error),
+        };
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(budget.saturating_sub(resolution))
+            .ok_or_else(|| Error::invalid("collection deadline overflow"))?;
         let revision =
             self.read(|connection| {
                 Ok(connection.query_row(
@@ -3253,6 +4235,7 @@ impl Namespace {
                 &id,
                 &mut super::verification::Pass {
                     request,
+                    protected: &protected,
                     progress: &mut progress,
                     permit: &permit,
                     deadline,
@@ -3351,12 +4334,12 @@ impl Namespace {
                 .as_ref()
                 .is_some_and(|context| cursor.current.as_ref() == Some(context.object()));
         progress.next = if complete { None } else { Some(cursor) };
+        let elapsed = start.elapsed() + resolution;
         progress.elapsed_nanos = Some(
-            u64::try_from(start.elapsed().as_nanos())
+            u64::try_from(elapsed.as_nanos())
                 .map_err(|_| Error::corrupt("collection duration overflow"))?,
         );
-        progress.elapsed_budget_exceeded =
-            Some(start.elapsed() > Duration::from_millis(request.bounds.max_duration_ms));
+        progress.elapsed_budget_exceeded = Some(elapsed > budget);
         if progress.cancelled && owned {
             verification.context.take();
         }
@@ -3413,7 +4396,20 @@ impl Namespace {
             Err(error) => return Err(error),
         };
         let mut object = self.object(id)?;
-        let eligibility = self.eligibility_locked(&object, true)?;
+        let mut eligibility = self.eligibility_locked(&object, true)?;
+        // Withdrawn objects are not reusable, so only published generations
+        // are kept. Matching by key also keeps a generation published for a
+        // protected key after the roots resolved.
+        if object.state == ObjectState::Published
+            && object.kind == ObjectKind::Generation
+            && object
+                .generation
+                .as_ref()
+                .is_some_and(|key| pass.protected.contains(key))
+        {
+            eligibility.eligible = false;
+            eligibility.reasons.push("protected-for-attach".into());
+        }
         if !eligibility.eligible {
             pass.progress.skipped += 1;
             if pass.progress.details.len() < self.policy()?.policy.work.page_objects as usize {

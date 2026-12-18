@@ -445,6 +445,7 @@ mod tests {
             allocation_version: 1,
             bounds: CollectionBounds::from_policy(&policy.policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let operation = namespace
             .accept_system_operation(

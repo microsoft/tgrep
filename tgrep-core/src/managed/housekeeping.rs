@@ -182,6 +182,7 @@ mod tests {
             allocation_version: 1,
             bounds: CollectionBounds::from_policy(&namespace.policy().unwrap().policy.collection),
             cursor: None,
+            protect: Vec::new(),
         };
         let mut request = request;
         for sequence in 3..100 {
@@ -313,6 +314,7 @@ mod tests {
                     &namespace.policy().unwrap().policy.collection,
                 ),
                 cursor: None,
+                protect: Vec::new(),
             };
             let operation = namespace
                 .accept_operation(
@@ -1355,12 +1357,16 @@ impl Namespace {
                 }
                 counts.receipts += self.transaction(|transaction| {
                     let blocked: bool = transaction.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM reservations WHERE operation_id=?1)
-                         OR EXISTS(SELECT 1 FROM objects WHERE state='preparing' AND json_extract(record,'$.operation')=?1)
-                         OR EXISTS(SELECT 1 FROM refs WHERE source_id=?1)",
-                        [id], |row| row.get(0),
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1 AND {})",
+                            super::management::referenced_operation()
+                        ),
+                        [id],
+                        |row| row.get(0),
                     )?;
-                    if blocked { return Ok(0); }
+                    if blocked {
+                        return Ok(0);
+                    }
                     Ok(transaction.execute("DELETE FROM operations WHERE id=?1", [id])? as u32)
                 })?;
             }

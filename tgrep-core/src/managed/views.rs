@@ -17,7 +17,7 @@ use crate::worktrees::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -261,6 +261,71 @@ fn root_key(root: &NativePath) -> Result<String> {
     Ok(blake3::hash(text(root)?.as_bytes()).to_hex().to_string())
 }
 
+fn view_at_root(
+    connection: &rusqlite::Connection,
+    root: &NativePath,
+) -> Result<Option<ViewRecord>> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT record FROM records WHERE kind='view-root' AND id=?1",
+            [root_key(root)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    id.map(|id| view_row(connection, &serde_json::from_str(&id)?))
+        .transpose()
+}
+
+/// The generation keys that attaching each root again would reuse: its view's
+/// current generation and the one a pending attach targets. A detached view
+/// keeps both pins in its record after it drops its references, so a
+/// generation stays reusable until collection removes it. Collection keeps a
+/// published generation with one of these keys, including one published after
+/// the roots resolved. Checkpoints are not protected because a fresh attach
+/// starts without one. A root that does not exist, is not a directory or has no
+/// view contributes nothing. `proceed` runs before each root resolves; once it
+/// returns false, nothing is protected.
+pub(crate) fn reusable_generations(
+    namespace: &Namespace,
+    roots: &[PathBuf],
+    mut proceed: impl FnMut() -> Result<bool>,
+) -> Result<Option<HashSet<GenerationKey>>> {
+    if roots.iter().any(|root| !root.is_absolute()) {
+        return Err(Error::invalid("protected roots must be absolute"));
+    }
+    let mut natives = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !proceed()? {
+            return Ok(None);
+        }
+        let resolved = std::fs::canonicalize(root)
+            .and_then(|root| Ok((std::fs::metadata(&root)?.is_dir(), root)));
+        match resolved {
+            Ok((true, root)) => natives.push(NativePath::from_path(&root)?),
+            Ok((false, _)) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut keys = HashSet::new();
+    if natives.is_empty() {
+        return Ok(Some(keys));
+    }
+    namespace.read(|connection| {
+        for root in &natives {
+            if let Some(view) = view_at_root(connection, root)? {
+                keys.extend(view.current.map(|pin| pin.key));
+                keys.extend(view.pending.map(|pin| pin.key));
+            }
+        }
+        Ok(Some(keys))
+    })
+}
+
 fn lease_key(owner: Option<&Id>, token: &Token) -> String {
     format!("{}:{}", owner.map_or("legacy", Id::as_str), token.as_str())
 }
@@ -398,7 +463,12 @@ impl ViewManager {
         &self.namespace
     }
 
-    pub fn accept_legacy_attach(&self, request: LegacyAttachRequest) -> Result<OperationRecord> {
+    /// Returns the receipt already held, so a replay of a finished attachment
+    /// cannot lose its receipt to pruning before the caller reads it.
+    pub fn accept_legacy_attach(
+        &self,
+        request: LegacyAttachRequest,
+    ) -> Result<(OperationRecord, super::management::OperationReadGuard)> {
         if self.legacy.is_none() {
             return Err(Error::incompatible(
                 "unmanaged leases cannot attach to managed storage",
@@ -413,7 +483,7 @@ impl ViewManager {
             "legacy-{}",
             blake3::hash(request.lease.as_str().as_bytes()).to_hex()
         ))?;
-        self.namespace.accept_system_operation(
+        self.namespace.accept_held_system_operation(
             token,
             "legacy-attach",
             serde_json::to_value(request)?,
@@ -497,18 +567,8 @@ impl ViewManager {
 
     pub fn lookup(&self, root: &Path) -> Result<Option<ViewRecord>> {
         let native = NativePath::from_path(&std::fs::canonicalize(root)?)?;
-        let key = root_key(&native)?;
-        self.namespace.read(|connection| {
-            let id: Option<String> = connection
-                .query_row(
-                    "SELECT record FROM records WHERE kind='view-root' AND id=?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            id.map(|id| view_row(connection, &serde_json::from_str(&id)?))
-                .transpose()
-        })
+        self.namespace
+            .read(|connection| view_at_root(connection, &native))
     }
 
     fn optional_slot(&self, id: &Id) -> Result<Option<Arc<ViewSlot>>> {

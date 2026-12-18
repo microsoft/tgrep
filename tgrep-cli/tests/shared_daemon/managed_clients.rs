@@ -847,14 +847,26 @@ fn reader_process(
 }
 
 fn collect_all(daemon: &Daemon, claim: &OwnerClaim, sequence: &mut u64) {
+    collect_all_protecting(daemon, claim, sequence, &[]);
+}
+
+fn collect_all_protecting(
+    daemon: &Daemon,
+    claim: &OwnerClaim,
+    sequence: &mut u64,
+    protect: &[PathBuf],
+) {
     let mut cursor = Value::Null;
     for _ in 0..32 {
         *sequence += 1;
-        let request = json!({"token":token(claim,*sequence),"request":{
+        let mut request = json!({"token":token(claim,*sequence),"request":{
             "policy_version":1,"allocation_version":1,"cursor":cursor,
             "bounds":{"max_duration_ms":1000,"max_examined":64,"max_removed":16,
                 "max_delete_bytes":1048576,"max_pages":64}
         }});
+        if !protect.is_empty() {
+            request["request"]["protect"] = json!(protect);
+        }
         let done = completed(daemon, &daemon.rpc("collections.start", request));
         assert_eq!(done["result"]["errors"], 0, "{done}");
         cursor = done["result"]["next"].clone();
@@ -993,6 +1005,106 @@ fn escaped_cross_process_readers_block_collection_and_idle_stop_then_allow_exact
         drop(guard);
         stop(&mut daemon);
     }
+}
+
+#[test]
+fn collection_protecting_a_root_keeps_its_index_for_reattach() {
+    let fixture = Fixture::new();
+    let mut configured = policy();
+    configured["retention"] = json!({"mode":"bounded","target_bytes":1});
+    configured["collection"]["max_pages"] = json!(64);
+    let mut daemon = start(&fixture, &configured, &["--no-watch"]);
+    assert!(
+        daemon.rpc("hello", json!({}))["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("collection-protect"))
+    );
+    let root = fs::canonicalize(&fixture.a).unwrap();
+    let (claim, guard) = owner(&daemon);
+    verified_attach(
+        &daemon,
+        &daemon.rpc("views.attach", attach_input(&fixture, &claim)),
+    );
+    let before = daemon.rpc("lookup", json!({"root":root}));
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"managed-client"}),
+    );
+    let mut sequence = 1;
+    collect_all_protecting(&daemon, &claim, &mut sequence, std::slice::from_ref(&root));
+    assert!(!removed(&daemon, &before["incarnation"]));
+
+    sequence += 1;
+    let mut input = attach_input(&fixture, &claim);
+    input["token"] = token(&claim, sequence);
+    input["request"]["lease"] = json!("reattached");
+    verified_attach(&daemon, &daemon.rpc("views.attach", input));
+    let reattached = daemon.rpc("lookup", json!({"root":root}));
+    assert_eq!(reattached["incarnation"], before["incarnation"]);
+    assert_scan_parity(&daemon, &fixture.a, fixture.temp.path());
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"reattached"}),
+    );
+
+    collect_all(&daemon, &claim, &mut sequence);
+    assert!(removed(&daemon, &before["incarnation"]));
+    daemon.rpc("owners.release", json!({"claim":claim}));
+    drop(guard);
+    stop(&mut daemon);
+}
+
+#[test]
+fn collection_reclaims_while_a_build_holds_the_only_worker() {
+    let fixture = Fixture::new();
+    let mut configured = policy();
+    configured["work"]["workers"] = json!(1);
+    configured["retention"] = json!({"mode":"bounded","target_bytes":1});
+    configured["collection"]["max_pages"] = json!(64);
+    let mut daemon = start(&fixture, &configured, &["--no-watch"]);
+    let (claim, guard) = owner(&daemon);
+    verified_attach(
+        &daemon,
+        &daemon.rpc("views.attach", attach_input(&fixture, &claim)),
+    );
+    let detached = daemon.rpc(
+        "lookup",
+        json!({"root":fs::canonicalize(&fixture.a).unwrap()}),
+    );
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"managed-client"}),
+    );
+
+    fs::write(fixture.b.join("notes.txt"), "shared_term newer\n").unwrap();
+    git(&fixture.b, &["commit", "-qam", "newer"]);
+    let hook = super::faults::pause(&daemon, "generation-built");
+    let mut input = attach_input(&fixture, &claim);
+    input["token"] = token(&claim, 2);
+    input["request"]["root"] = json!(fs::canonicalize(&fixture.b).unwrap());
+    input["request"]["revision"] = json!(git(&fixture.b, &["rev-parse", "HEAD"]));
+    input["request"]["lease"] = json!("building");
+    let building = daemon.rpc("views.attach", input);
+    let barrier = super::faults::reached(&daemon, &hook);
+    assert_eq!(barrier["reached_operation"], building["id"], "{barrier}");
+
+    // The build holds the only shared worker and work slot until released.
+    let mut sequence = 2;
+    collect_all(&daemon, &claim, &mut sequence);
+    assert!(removed(&daemon, &detached["incarnation"]));
+    let status = daemon.rpc("testing.status", json!({}));
+    assert_eq!(status["stage"], "waiting", "{status}");
+
+    daemon.rpc("testing.release", json!({"id":hook["ticket"]}));
+    verified(&daemon, completed(&daemon, &building));
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"building"}),
+    );
+    daemon.rpc("owners.release", json!({"claim":claim}));
+    drop(guard);
+    stop(&mut daemon);
 }
 
 #[test]

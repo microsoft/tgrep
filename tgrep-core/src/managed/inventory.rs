@@ -10,7 +10,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::ReadDir;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PAGE_LIMIT: u32 = 256;
@@ -389,11 +389,13 @@ impl Namespace {
         let cached_file = if let Some(expected) = &expected
             && matches!(&frame.area, Area::Object(_))
         {
-            let cache = self.verification.try_lock().map_err(|error| match error {
-                TryLockError::WouldBlock => Error::busy("member-verifier-active"),
-                TryLockError::Poisoned(_) => Error::corrupt("member verification cache poisoned"),
-            })?;
-            if let Some(context) = cache.as_ref()
+            // Claiming the slot, not just locking the cache, makes a traversal
+            // that arrives during the check fail busy instead of waiting
+            // behind its filesystem I/O.
+            let cache = self
+                .try_active_verification()?
+                .ok_or_else(|| Error::busy("member-verifier-active"))?;
+            if let Some(context) = cache.context.as_ref()
                 && super::FileIdentity::of(&context.native.file)? == expected.identity
             {
                 context.check(&frame.directory)?;

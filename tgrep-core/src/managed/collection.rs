@@ -1217,6 +1217,66 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgement_keeps_a_finished_receipt_that_still_holds_a_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let target = payload(&namespace, "target", b"target", ObjectState::Published).0;
+        let migration = namespace
+            .accept_system_operation(
+                Token::parse("migration").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        namespace
+            .record_operation_result(&migration.id, Ok(serde_json::json!({})), false)
+            .unwrap();
+        // A migration that failed to clear its reference leaves it behind on
+        // its finished receipt.
+        namespace
+            .transaction(|transaction| {
+                Namespace::add_reference(
+                    transaction,
+                    &Id::new()?,
+                    crate::managed::ReferenceKind::Migration,
+                    migration.id.as_str(),
+                    &target.id,
+                    None,
+                )
+            })
+            .unwrap();
+        let acknowledge =
+            || namespace.acknowledge_operations(&migration.token.scope, migration.token.sequence);
+        let error = acknowledge().unwrap_err();
+        assert_eq!(
+            error.reason_code, "operation-still-protects-preparation",
+            "{error:?}"
+        );
+        assert!(namespace.operation(&migration.id).is_ok());
+        namespace
+            .transaction(|transaction| {
+                transaction.execute(
+                    "DELETE FROM refs WHERE source_id=?1",
+                    [migration.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(acknowledge().unwrap(), migration.token.sequence);
+        assert!(
+            namespace
+                .operation(&migration.id)
+                .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+        );
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

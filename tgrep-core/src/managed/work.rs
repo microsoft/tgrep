@@ -684,11 +684,10 @@ impl Namespace {
             )?;
             if pending { return Err(Error::busy("uncompleted-operation-before-watermark")); }
             let referenced: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operations p JOIN objects o
-                 ON json_extract(o.record,'$.operation')=p.id AND o.state='preparing'
-                 WHERE p.scope=?1 AND p.sequence<=?2)
-                 OR EXISTS(SELECT 1 FROM operations p JOIN reservations r ON r.operation_id=p.id
-                 WHERE p.scope=?1 AND p.sequence<=?2)",
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE scope=?1 AND sequence<=?2 AND {})",
+                    super::management::referenced_operation()
+                ),
                 params![scope.as_str(),sql_integer(through)?], |row| row.get(0),
             )?;
             if referenced { return Err(Error::busy("operation-still-protects-preparation")); }

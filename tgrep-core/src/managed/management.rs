@@ -51,9 +51,9 @@ pub fn remove_control_file(path: &std::path::Path, identity: &super::FileIdentit
     super::storage::Directory::open(parent)?.remove_file(name, identity)
 }
 
-/// SQL condition for a finished receipt that still protects preparation or a
-/// reference, which neither system receipt path may delete.
-fn referenced_operation() -> String {
+/// SQL condition for a receipt that still protects preparation or a
+/// reference, which no receipt deletion, including acknowledgement, may remove.
+pub(super) fn referenced_operation() -> String {
     format!(
         "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
         super::OPERATION_REFERENCE_KINDS

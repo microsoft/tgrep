@@ -117,7 +117,8 @@ pub struct PrivateExhaustion {
     /// What a refresh admitted now would reserve.
     pub available_private_bytes: u64,
     /// Whether automatic reconciliation should wait: enough failures and no
-    /// more memory than they already had.
+    /// more memory than they already had. Never true for a ready view, whose
+    /// verification keeps running while it serves.
     pub parked: bool,
     /// The last failure's detail.
     pub detail: String,
@@ -436,7 +437,8 @@ impl Namespace {
     }
 
     /// The private bytes a view's work admitted now would reserve, or zero
-    /// when retained memory already fills the limit.
+    /// when retained memory and other reservations leave less than the
+    /// minimum a view's work needs, which admission would refuse.
     pub(crate) fn view_private_grant(&self) -> Result<u64> {
         let policy = self.policy()?.policy;
         let allocation = self.allocation()?;
@@ -450,7 +452,12 @@ impl Namespace {
             Err(error) if error.category == ErrorCategory::ResourcePressure => 0,
             Err(error) => return Err(error),
         };
-        Ok(view_private_request(&policy, &allocation).min(room))
+        let grant = view_private_request(&policy, &allocation).min(room);
+        Ok(if grant < policy.work.minimum_private_bytes()? {
+            0
+        } else {
+            grant
+        })
     }
 
     fn reserve_inner(

@@ -1583,17 +1583,26 @@ reservation in use. The view remembers, for its current commit and input
 epoch, how many consecutive passes failed this way, the largest reservation
 they ran with and the last detail. `views.status` and ordinary `status` report
 this as `private_exhaustion` (`failures`, `granted_private_bytes`,
-`available_private_bytes`, `parked`, `detail`), and `null` otherwise. After
+`available_private_bytes`, `parked`, `detail`), and `null` otherwise.
+`available_private_bytes` is what a pass admitted now would reserve, or 0 when
+the free private memory is below the minimum a view's work needs. After
 three such failures, while a pass admitted now would reserve no more than
-they had, the view is `parked`: automatic reconciliation stops retrying it,
-because an identical pass would fail identically, and it keeps serving its
-previous publication. New inputs (an event, a rescan or a new commit) start
-the count over, and a larger policy or allocation, or private memory that
-other work releases, ends the parking at the next scheduler tick; retries
-then resume under the ordinary failure backoff, which a parked view has
-usually already waited out. Explicit `views.refresh` and periodic polling
-passes still run, and a publication clears the record. The record is not
-persisted, so a restarted daemon retries three times before parking again.
+they had, a view that is not ready is `parked`: automatic reconciliation stops
+retrying it, because an identical pass would fail identically, and it keeps
+serving its previous publication. New inputs (an event, a rescan or a new
+commit) start the count over, and a larger policy or allocation, or private
+memory that other work releases, ends the parking at the next scheduler tick;
+retries then resume under the ordinary failure backoff, which a parked view has
+usually already waited out. A native watcher can miss the change that would
+end the parking, such as the removal of the files that exhausted memory, so a
+parked native view still retries at content verification's cadence
+(`content_interval_ms`, backed off by each attempt's cost); a failed retry
+is recorded in `last_verification` like a failed content verification, and
+its cost paces the next one. Explicit `views.refresh` and periodic polling
+passes still run, and a publication clears the record. A ready view's verification
+can also exhaust its memory; it is never reported `parked`, since its
+verification keeps its usual cadence. The record is not persisted, so a
+restarted daemon retries three times before parking again.
 
 Managed native registration uses recursive roots on Windows
 (`ReadDirectoryChangesW`) and macOS (FSEvents), without enumerating worktree
@@ -1906,7 +1915,8 @@ namespace, may be noticed up to one idle tick later. A collection continuation
 or a view that is not ready waiting out its retry interval counts as idle, so
 ticks back off while it waits; the work still starts on the first 100 ms tick
 after it falls due. A parked view counts as idle until its inputs or private
-grant change. This trades a bounded scheduling lag for less catalog I/O
+grant change, or, under a native watcher, its content verification falls due.
+This trades a bounded scheduling lag for less catalog I/O
 competing with running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, in three

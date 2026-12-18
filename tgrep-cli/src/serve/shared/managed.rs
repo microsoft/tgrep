@@ -2483,28 +2483,36 @@ impl State {
             reread_attempt_elapsed,
         );
         let periodic = polling && (stat_due || reread_due);
+        let native = !polling && !self.watches.no_watch && monitor.watcher.is_some();
         // Retrying after repeated private-memory failures on unchanged inputs
         // fails again until the inputs change or more private memory would be
         // granted. New inputs end the parking, and every pass re-reads the
         // grant, so freed memory or a larger budget also resumes retries under
         // the ordinary failure backoff.
-        if !status.ready
+        let parked = !status.ready
             && !periodic
             && status
                 .private_exhaustion
                 .as_ref()
-                .is_some_and(|exhaustion| exhaustion.parked)
-        {
+                .is_some_and(|exhaustion| exhaustion.parked);
+        // A native watcher can miss the change that would end the parking,
+        // such as removing the files that exhausted memory, so a parked native
+        // view still retries at content verification's low frequency, backed
+        // off by each attempt's cost. Polling's periodic passes already
+        // advance its inputs, and without a watcher nothing is missed.
+        let repair = parked
+            && native
+            && reread_attempt_elapsed
+                >= verification_delay(
+                    self.watches.interval.saturating_mul(REREAD_INTERVALS),
+                    monitor.reread_cost,
+                );
+        if parked && !repair {
             return Ok(ViewSchedule::default());
         }
         // Healthy native views are verified while serving; only a detected
         // difference closes readiness.
-        let verify = !periodic
-            && status.ready
-            && !polling
-            && !self.watches.no_watch
-            && monitor.watcher.is_some()
-            && (stat_due || reread_due);
+        let verify = !periodic && status.ready && native && (stat_due || reread_due);
         if (!status.ready || periodic || verify) && schedule_elapsed >= retry {
             monitor.last_schedule = Instant::now();
             drop(monitor);
@@ -2521,7 +2529,10 @@ impl State {
                     view: slot.id().clone(),
                     expected_version: status.authoritative.version,
                     allocation_version: self.namespace.allocation()?.version,
-                    verify,
+                    // A stale view reconciles as an ordinary pass either way;
+                    // as a verification, a failed repair records its attempt
+                    // and cost, which pace the next one.
+                    verify: verify || repair,
                     metadata_only: (periodic || verify) && !reread_due,
                 },
             )?;

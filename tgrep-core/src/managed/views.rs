@@ -2035,7 +2035,7 @@ impl ViewManager {
                 private_exhaustion: None,
             });
         };
-        let private_exhaustion = self.private_exhaustion(&slot, &authoritative)?;
+        let mut private_exhaustion = self.private_exhaustion(&slot, &authoritative)?;
         let state = slot
             .state
             .lock()
@@ -2056,6 +2056,11 @@ impl ViewManager {
         } else {
             (false, false)
         };
+        // Parking only holds back the retries of a stale view; a ready view's
+        // verification keeps running on its usual cadence.
+        if ready && let Some(exhaustion) = &mut private_exhaustion {
+            exhaustion.parked = false;
+        }
         Ok(ViewStatus {
             authoritative,
             ready,

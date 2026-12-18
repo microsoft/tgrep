@@ -1878,7 +1878,7 @@ impl State {
                     .cloned()
                     .ok_or_else(|| Error::invalid("view has no monitor"))?;
                 self.settle_view_work(&input.view, &monitor)?;
-                self.schedule_view_with_elapsed(&slot, |_| {
+                self.schedule_view_with_elapsed(&slot, &mut None, |_| {
                     (
                         Duration::from_secs(30),
                         Duration::from_millis(input.elapsed_ms),
@@ -1925,12 +1925,16 @@ impl State {
                 enum Kind {
                     Rescan,
                     Failure,
+                    /// Creating `path`, relative to the view's root.
+                    Create,
                 }
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Input {
                     view: Id,
                     kind: Kind,
+                    #[serde(default)]
+                    path: Option<PathBuf>,
                 }
                 let input: Input = decode(request.params.clone())?;
                 let slot = self.views.slot(&input.view)?;
@@ -1959,6 +1963,14 @@ impl State {
                     Kind::Failure => Err(notify::Error::generic(
                         "injected native watcher uncertainty",
                     )),
+                    Kind::Create => {
+                        Ok(
+                            notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
+                                .add_path(slot.root().join(input.path.as_deref().ok_or_else(
+                                    || Error::invalid("a create event needs a path"),
+                                )?)),
+                        )
+                    }
                 };
                 watch_event(
                     &slot,
@@ -2394,8 +2406,8 @@ impl State {
         Ok(())
     }
 
-    fn schedule_view(&self, slot: &Arc<ViewSlot>) -> Result<ViewSchedule> {
-        self.schedule_view_with_elapsed(slot, |monitor| {
+    fn schedule_view(&self, slot: &Arc<ViewSlot>, grant: &mut Option<u64>) -> Result<ViewSchedule> {
+        self.schedule_view_with_elapsed(slot, grant, |monitor| {
             (
                 monitor.last_schedule.elapsed(),
                 monitor.last_reconcile.elapsed(),
@@ -2406,12 +2418,16 @@ impl State {
         })
     }
 
+    /// `grant` keeps the private memory a refresh admitted now would reserve
+    /// across one pass over a page of views; reservations change only when
+    /// queued work runs, not when this enqueues it.
     fn schedule_view_with_elapsed(
         &self,
         slot: &Arc<ViewSlot>,
+        grant: &mut Option<u64>,
         elapsed: impl FnOnce(&Monitor) -> (Duration, Duration, Duration, Duration, Duration),
     ) -> Result<ViewSchedule> {
-        let status = self.views.status(slot.id())?;
+        let status = self.views.scheduling_status(slot.id(), grant)?;
         if status.leases == 0 {
             return Ok(ViewSchedule::default());
         }
@@ -2486,9 +2502,9 @@ impl State {
         let native = !polling && !self.watches.no_watch && monitor.watcher.is_some();
         // Retrying after repeated private-memory failures on unchanged inputs
         // fails again until the inputs change or more private memory would be
-        // granted. New inputs end the parking, and every pass re-reads the
-        // grant, so freed memory or a larger budget also resumes retries under
-        // the ordinary failure backoff.
+        // granted. New inputs end the parking, and every scheduler pass re-reads
+        // the grant, so freed memory or a larger budget also resumes retries
+        // under the ordinary failure backoff.
         let parked = !status.ready
             && !periodic
             && status
@@ -2498,7 +2514,9 @@ impl State {
         // A native watcher can miss the change that would end the parking,
         // such as removing the files that exhausted memory, so a parked native
         // view still retries at content verification's low frequency, backed
-        // off by each attempt's cost. Polling's periodic passes already
+        // off by each attempt's cost. As a content verification of a view with
+        // nothing ready to verify, the retry rereads every file instead of
+        // trusting the watcher's hints. Polling's periodic passes already
         // advance its inputs, and without a watcher nothing is missed.
         let repair = parked
             && native
@@ -2529,9 +2547,9 @@ impl State {
                     view: slot.id().clone(),
                     expected_version: status.authoritative.version,
                     allocation_version: self.namespace.allocation()?.version,
-                    // A stale view reconciles as an ordinary pass either way;
-                    // as a verification, a failed repair records its attempt
-                    // and cost, which pace the next one.
+                    // A stale view's verification reconciles it instead: a
+                    // content verification rereads every file, and a failed
+                    // repair records its attempt and cost, which pace the next.
                     verify: verify || repair,
                     metadata_only: (periodic || verify) && !reread_due,
                 },
@@ -3203,8 +3221,9 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     }
                     match scheduler.views.slots_page(view_after.as_ref()) {
                         Ok((slots, next)) => {
+                            let mut grant = None;
                             for slot in &slots {
-                                match scheduler.schedule_view(slot) {
+                                match scheduler.schedule_view(slot, &mut grant) {
                                     Ok(schedule) => {
                                         quiet &= !schedule.active;
                                         wake = [wake, schedule.wake].into_iter().flatten().min();

@@ -1101,7 +1101,7 @@ view that is not ready runs ahead of other views' background verification.
 memory on the view's current inputs. After three, with no more memory to
 grant, a view that is not ready is `parked`: automatic retries wait for new
 inputs or more memory, and under a native watcher also retry at content
-verification's cadence, in case the watcher missed the change (see [Advancing and reconciling views](SHARED_WORKTREE_INDEXES.md#advancing-and-reconciling-views)).
+verification's cadence, rereading every file, in case the watcher missed the change (see [Advancing and reconciling views](SHARED_WORKTREE_INDEXES.md#advancing-and-reconciling-views)).
 Searches are not queued work: they run on their own threads and thread pool,
 so a running reconciliation or verification slows them only by sharing CPU
 and disk. Use `--no-index` for current disk bytes.

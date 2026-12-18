@@ -1544,6 +1544,10 @@ verified reads when the walk reports the same trusted identity, size and mtime.
 Those paths need neither a content open nor verification parent batches.
 Changed, explicitly hinted or unverified paths are read, decoded and hashed.
 Content checks read every admitted file, including same-stat rewrites.
+A content check of a view that is not ready has no publication to verify, so
+it repairs the view with a pass that rereads every admitted file instead of
+one guided by pending hints; an edit the watcher missed whose size and mtime
+still match is therefore read too.
 Queries keep using that snapshot throughout. If nothing differs, the operation
 completes with `{"verified":true,"changed":false}` and publishes nothing.
 The first detected difference marks the view stale, which closes `ready`
@@ -1585,7 +1589,9 @@ they ran with and the last detail. `views.status` and ordinary `status` report
 this as `private_exhaustion` (`failures`, `granted_private_bytes`,
 `available_private_bytes`, `parked`, `detail`), and `null` otherwise.
 `available_private_bytes` is what a pass admitted now would reserve, or 0 when
-the free private memory is below the minimum a view's work needs. After
+the free private memory is below the minimum a view's work needs. Status
+computes it when asked; the scheduler computes it at most once per page of
+views (`work.page_objects`) and only for a view that could be parked. After
 three such failures, while a pass admitted now would reserve no more than
 they had, a view that is not ready is `parked`: automatic reconciliation stops
 retrying it, because an identical pass would fail identically, and it keeps
@@ -1596,7 +1602,8 @@ retries then resume under the ordinary failure backoff, which a parked view has
 usually already waited out. A native watcher can miss the change that would
 end the parking, such as the removal of the files that exhausted memory, so a
 parked native view still retries at content verification's cadence
-(`content_interval_ms`, backed off by each attempt's cost); a failed retry
+(`content_interval_ms`, backed off by each attempt's cost), rereading every
+admitted file as described above; a failed retry
 is recorded in `last_verification` like a failed content verification, and
 its cost paces the next one. Explicit `views.refresh` and periodic polling
 passes still run, and a publication clears the record. A ready view's verification

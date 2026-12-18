@@ -1206,7 +1206,8 @@ fn private_exhaustion_policy() -> Value {
 }
 
 /// Returns the added directory and the parked status, once the failing passes
-/// have released their reservations and nothing is queued.
+/// have released their reservations and nothing is queued. The directory is
+/// reported as a path hint, so the failing passes are hinted rather than full.
 fn park_on_private_exhaustion(
     daemon: &Daemon,
     fixture: &Fixture,
@@ -1219,7 +1220,7 @@ fn park_on_private_exhaustion(
     }
     daemon.rpc(
         "testing.watch-event",
-        json!({"view":view["view"],"kind":"rescan"}),
+        json!({"view":view["view"],"kind":"create","path":"wide"}),
     );
     // A job's work clears before its permit releases the reservation, which
     // briefly leaves less memory available than the failures were granted.
@@ -1308,6 +1309,70 @@ fn repeated_private_exhaustion_parks_automatic_retries_until_inputs_change() {
 }
 
 #[test]
+fn parked_view_resumes_when_more_private_memory_is_granted() {
+    let fixture = Fixture::new();
+    let mut daemon = start(&fixture, &private_exhaustion_policy(), &["--no-watch"]);
+    let (claim, guard) = owner(&daemon);
+    verified_attach(
+        &daemon,
+        &daemon.rpc("views.attach", attach_input(&fixture, &claim)),
+    );
+    let view = daemon.rpc(
+        "lookup",
+        json!({"root":fs::canonicalize(&fixture.a).unwrap()}),
+    );
+    wait_for(
+        &daemon,
+        "views.status",
+        json!({"id":view["view"]}),
+        |status| status["ready"] == true && status["work"].is_null(),
+    );
+    let (_, parked) = park_on_private_exhaustion(&daemon, &fixture, &view);
+
+    // Raising the private memory a view's work is granted, with the files and
+    // inputs unchanged, resumes the retries without a timer or an event.
+    let status = daemon.rpc("namespace.status", json!({}));
+    let mut raised = private_exhaustion_policy();
+    raised["work"]["private_work_bytes"] = json!(64 * 1024 * 1024);
+    completed(
+        &daemon,
+        &daemon.rpc(
+            "metadata.start",
+            json!({"token":token(&claim,2),"request":{"method":"policy","params":{
+                "expected_version":status["policy"]["version"],"policy":raised
+            }}}),
+        ),
+    );
+    let mut allocation = status["allocation"].clone();
+    allocation["private_work_bytes"] = json!(64 * 1024 * 1024);
+    completed(
+        &daemon,
+        &daemon.rpc(
+            "metadata.start",
+            json!({"token":token(&claim,3),"request":{"method":"allocation","params":{
+                "expected_version":status["allocation"]["version"],"allocation":allocation
+            }}}),
+        ),
+    );
+    let repaired = wait_for(
+        &daemon,
+        "views.status",
+        json!({"id":view["view"]}),
+        |status| status["ready"] == true && status["work"].is_null(),
+    );
+    assert!(repaired["private_exhaustion"].is_null(), "{repaired}");
+    assert_eq!(repaired["input_epoch"], parked["input_epoch"], "{repaired}");
+    assert_scan_parity(&daemon, &fixture.a, fixture.temp.path());
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"managed-client"}),
+    );
+    daemon.rpc("owners.release", json!({"claim":claim}));
+    drop(guard);
+    stop(&mut daemon);
+}
+
+#[test]
 fn parked_native_view_retries_at_content_verification_cadence() {
     let fixture = Fixture::new();
     let mut daemon = start(
@@ -1332,13 +1397,33 @@ fn parked_native_view_retries_at_content_verification_cadence() {
             status["ready"] == true && status["work"].is_null() && status["watch_mode"] == "native"
         },
     );
-    // The watcher misses both adding and removing the files.
+    // The watcher misses adding and removing the files, and an edit that
+    // leaves the file's metadata and Git status unchanged.
     daemon.rpc(
         "testing.suppress-watch-events",
         json!({"view":view["view"],"suppress":true}),
     );
     let (wide, parked) = park_on_private_exhaustion(&daemon, &fixture, &view);
     fs::remove_dir_all(&wide).unwrap();
+    let path = fixture.a.join("notes.txt");
+    let metadata = fs::metadata(&path).unwrap();
+    git(
+        &fixture.a,
+        &["update-index", "--assume-unchanged", "notes.txt"],
+    );
+    fs::write(&path, "shared_term fresh\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), metadata.len());
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+    assert!(git(&fixture.a, &["status", "--porcelain", "--", "notes.txt"]).is_empty());
 
     // Until a content verification would be due, the parked view waits.
     daemon.rpc(
@@ -1364,6 +1449,15 @@ fn parked_native_view_retries_at_content_verification_cadence() {
     assert!(repaired["private_exhaustion"].is_null(), "{repaired}");
     assert_eq!(repaired["input_epoch"], parked["input_epoch"], "{repaired}");
     assert_eq!(repaired["watch_mode"], "native", "{repaired}");
+    // The repair reread every file rather than trusting the missed hints.
+    assert_eq!(repaired["last_reconcile"]["full"], true, "{repaired}");
+    let found = daemon.rpc(
+        "search",
+        json!({"root":view["root"],"view":view["view"],"expected_version":view["version"],
+            "query":{"pattern":"shared_term fresh"}}),
+    );
+    assert_eq!(found["matches"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["matches"][0]["file"], "notes.txt", "{found}");
     assert_scan_parity(&daemon, &fixture.a, fixture.temp.path());
     daemon.rpc(
         "views.detach",

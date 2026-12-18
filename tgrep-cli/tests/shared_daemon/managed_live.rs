@@ -1196,6 +1196,97 @@ fn failed_and_cancelled_polling_passes_back_off_until_retry_or_new_input() {
 }
 
 #[test]
+fn repeated_private_exhaustion_parks_automatic_retries_until_inputs_change() {
+    let fixture = Fixture::new();
+    let mut configured = policy();
+    configured["work"]["private_work_bytes"] = json!(4 * 1024 * 1024);
+    configured["work"]["sort_buffer_bytes"] = json!(16 * 1024);
+    configured["work"]["blob_bytes"] = json!(16 * 1024);
+    let mut daemon = start(&fixture, &configured, &["--watch-mode", "auto"]);
+    let (claim, guard) = owner(&daemon);
+    verified_attach(
+        &daemon,
+        &daemon.rpc("views.attach", attach_input(&fixture, &claim)),
+    );
+    let view = daemon.rpc(
+        "lookup",
+        json!({"root":fs::canonicalize(&fixture.a).unwrap()}),
+    );
+    wait_for(
+        &daemon,
+        "views.status",
+        json!({"id":view["view"]}),
+        |status| status["ready"] == true && status["work"].is_null(),
+    );
+    daemon.rpc(
+        "testing.suppress-watch-events",
+        json!({"view":view["view"],"suppress":true}),
+    );
+    let wide = fixture.a.join("wide");
+    fs::create_dir(&wide).unwrap();
+    for index in 0..2000 {
+        fs::write(wide.join(format!("private-{index:04}.txt")), b"").unwrap();
+    }
+    daemon.rpc(
+        "testing.watch-event",
+        json!({"view":view["view"],"kind":"rescan"}),
+    );
+    let parked = wait_for(
+        &daemon,
+        "views.status",
+        json!({"id":view["view"]}),
+        |status| status["private_exhaustion"]["parked"] == true && status["work"].is_null(),
+    );
+    let exhaustion = &parked["private_exhaustion"];
+    assert_eq!(parked["ready"], false, "{parked}");
+    assert_eq!(exhaustion["failures"], 3, "{parked}");
+    assert_eq!(exhaustion["granted_private_bytes"], 2 * 1024 * 1024);
+    assert_eq!(
+        exhaustion["available_private_bytes"],
+        exhaustion["granted_private_bytes"]
+    );
+    assert!(
+        exhaustion["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("requested "),
+        "{parked}"
+    );
+
+    // An overdue retry of a parked view enqueues nothing.
+    daemon.rpc(
+        "testing.reconcile-timer",
+        json!({"view":view["view"],"elapsed_ms":86_400_000}),
+    );
+    let idle = daemon.rpc("views.status", json!({"id":view["view"]}));
+    assert!(idle["work"].is_null(), "{idle}");
+    assert!(idle["queued_work"].as_array().unwrap().is_empty(), "{idle}");
+    assert_eq!(idle["input_epoch"], parked["input_epoch"], "{idle}");
+    assert_eq!(idle["private_exhaustion"], parked["private_exhaustion"]);
+
+    fs::remove_dir_all(&wide).unwrap();
+    daemon.rpc(
+        "testing.watch-event",
+        json!({"view":view["view"],"kind":"rescan"}),
+    );
+    let repaired = wait_for(
+        &daemon,
+        "views.status",
+        json!({"id":view["view"]}),
+        |status| status["ready"] == true && status["work"].is_null(),
+    );
+    assert!(repaired["private_exhaustion"].is_null(), "{repaired}");
+    assert_scan_parity(&daemon, &fixture.a, fixture.temp.path());
+    daemon.rpc(
+        "views.detach",
+        json!({"owner":claim.owner,"lease":"managed-client"}),
+    );
+    daemon.rpc("owners.release", json!({"claim":claim}));
+    drop(guard);
+    stop(&mut daemon);
+}
+
+#[test]
 fn superseded_native_content_verification_retains_evidence_and_advances_its_timer() {
     let fixture = Fixture::new();
     let mut daemon = start(&fixture, &policy(), &["--watch-mode", "auto"]);

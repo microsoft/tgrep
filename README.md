@@ -1097,6 +1097,10 @@ watcher input by kind, metadata-only notifications filtered as unchanged, file
 notifications kept and why, invalidated paths and epoch advances. `queued_work` shows whether the view's
 accepted work is running or queued, and in which scheduling class; work for a
 view that is not ready runs ahead of other views' background verification.
+`private_exhaustion` reports passes that ran out of reserved private work
+memory on the view's current inputs. After three, with no more memory to
+grant, the view is `parked` and automatic retries wait for new inputs or more
+memory (see [Advancing and reconciling views](SHARED_WORKTREE_INDEXES.md#advancing-and-reconciling-views)).
 Searches are not queued work: they run on their own threads and thread pool,
 so a running reconciliation or verification slows them only by sharing CPU
 and disk. Use `--no-index` for current disk bytes.

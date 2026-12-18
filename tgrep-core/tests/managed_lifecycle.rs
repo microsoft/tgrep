@@ -619,6 +619,81 @@ fn metadata_walk_reserves_directory_queue_before_retaining_a_wide_tree() {
 }
 
 #[test]
+fn repeated_private_exhaustion_parks_until_more_memory_is_granted() {
+    use tgrep_core::managed::{OperationState, RefreshRequest};
+    const MIB: u64 = 1024 * 1024;
+    let mut fixture = Fixture::new();
+    fixture.namespace.activate().unwrap();
+    let manager = fixture.manager();
+    let view = fixture.attach(&manager);
+    for index in 0..2000 {
+        fs::write(fixture.root.join(format!("private-{index:04}.txt")), b"").unwrap();
+    }
+    let original = fixture.namespace.policy().unwrap();
+    let mut bounded = original.policy.clone();
+    bounded.work.private_work_bytes = 4 * MIB;
+    bounded.work.sort_buffer_bytes = 16 * 1024;
+    bounded.work.blob_bytes = 16 * 1024;
+    let bounded = fixture
+        .namespace
+        .update_policy(original.version, bounded)
+        .unwrap();
+    let owner = fixture.owner.registration().owner.clone();
+    let refresh = |token| {
+        let operation = manager
+            .accept_refresh(
+                token,
+                RefreshRequest {
+                    view: view.id.clone(),
+                    expected_version: view.version,
+                    owner: owner.clone(),
+                    allocation_version: 1,
+                },
+            )
+            .unwrap();
+        manager.execute(&operation.id).unwrap()
+    };
+    for failures in 1..=3 {
+        let failed = refresh(fixture.token("exhausted"));
+        assert_eq!(failed.state, OperationState::Failed, "{failed:?}");
+        assert_eq!(
+            failed.error.as_ref().unwrap()["reason_code"],
+            "reserved-private-memory-exhausted"
+        );
+        let exhaustion = manager
+            .status(&view.id)
+            .unwrap()
+            .private_exhaustion
+            .unwrap();
+        assert_eq!(exhaustion.failures, failures);
+        assert_eq!(exhaustion.granted_private_bytes, 2 * MIB);
+        assert_eq!(exhaustion.available_private_bytes, 2 * MIB);
+        assert_eq!(exhaustion.parked, failures == 3, "{exhaustion:?}");
+        assert!(
+            exhaustion.detail.starts_with("requested "),
+            "{exhaustion:?}"
+        );
+    }
+    fixture
+        .namespace
+        .update_policy(bounded.version, original.policy)
+        .unwrap();
+    let exhaustion = manager
+        .status(&view.id)
+        .unwrap()
+        .private_exhaustion
+        .unwrap();
+    assert_eq!(exhaustion.failures, 3);
+    assert!(exhaustion.available_private_bytes > exhaustion.granted_private_bytes);
+    assert!(!exhaustion.parked, "{exhaustion:?}");
+    let completed = refresh(fixture.token("granted"));
+    assert_eq!(completed.state, OperationState::Completed, "{completed:?}");
+    let status = manager.status(&view.id).unwrap();
+    assert!(status.ready);
+    assert!(status.private_exhaustion.is_none());
+}
+
+#[test]
 fn repeated_blob_extraction_uses_table_capacity_not_a_whole_blob_worst_case() {
     let mut fixture = Fixture::new();
     let contents = b"Bounded repeated source line\n".repeat(24_000);

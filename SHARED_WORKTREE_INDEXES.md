@@ -1576,6 +1576,25 @@ clean Git status and a drained watcher queue do not prove absence of unreported
 writes (including active/mapped writers). An unavailable/inactive journal is not
 an empty journal and does not justify skipping initial content verification.
 
+A reconciliation that needs more private work memory than its reservation
+fails with `resource-pressure` / `reserved-private-memory-exhausted`; the detail
+names the bytes requested, the source location that requested them and the
+reservation in use. The view remembers, for its current commit and input
+epoch, how many consecutive passes failed this way, the largest reservation
+they ran with and the last detail. `views.status` and ordinary `status` report
+this as `private_exhaustion` (`failures`, `granted_private_bytes`,
+`available_private_bytes`, `parked`, `detail`), and `null` otherwise. After
+three such failures, while a pass admitted now would reserve no more than
+they had, the view is `parked`: automatic reconciliation stops retrying it,
+because an identical pass would fail identically, and it keeps serving its
+previous publication. New inputs (an event, a rescan or a new commit) start
+the count over, and a larger policy or allocation, or private memory that
+other work releases, ends the parking at the next scheduler tick; retries
+then resume under the ordinary failure backoff, which a parked view has
+usually already waited out. Explicit `views.refresh` and periodic polling
+passes still run, and a publication clears the record. The record is not
+persisted, so a restarted daemon retries three times before parking again.
+
 Managed native registration uses recursive roots on Windows
 (`ReadDirectoryChangesW`) and macOS (FSEvents), without enumerating worktree
 descendants first. It watches the canonical worktree and Git/common metadata
@@ -1884,10 +1903,11 @@ signature (a lifecycle trigger, a view input epoch from a watcher event or
 refresh, an attached or detached view, or a job finishing) runs the next full
 tick immediately. Other changes, such as a lease release on an otherwise idle
 namespace, may be noticed up to one idle tick later. A collection continuation
-waiting out its retry interval counts as idle, so ticks back off while it
-waits; the continuation still starts on the first 100 ms tick after it falls
-due. This trades a bounded scheduling lag for less catalog I/O competing with
-running reconciliation.
+or a view that is not ready waiting out its retry interval counts as idle, so
+ticks back off while it waits; the work still starts on the first 100 ms tick
+after it falls due. A parked view counts as idle until its inputs or private
+grant change. This trades a bounded scheduling lag for less catalog I/O
+competing with running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, in three
 classes. One more entry is reserved for the scheduler's own collection pass,

@@ -1905,12 +1905,17 @@ job, and those readers are bounded by `work.max_receipts` plus the same two
 entries, so jobs that fill the receipt limit cannot keep an admitted pass from
 being queued. Finished internal receipts are pruned past the newest
 `work.page_objects` even while a long build or reconciliation is still
-running, so receipts that finish beside it do not fill the limit; each
-scheduler tick prunes at most `work.page_objects` of them, and a full page
-keeps the scheduler at its 100 ms tick until the backlog drains. While the
-receipt table is full, a finished scheduled pass's receipt is also retired
-once the scheduler has read its result, even among the newest
-`work.page_objects`, so consecutive passes do not fill the limit themselves.
+running, so receipts that finish beside it do not fill the limit. Each
+scheduler tick examines at most `work.page_objects` of them, resuming where
+the previous tick stopped and starting over once it reaches the end, so
+receipts still being read count against a page instead of being examined
+again on every tick; only a tick that retires a full page keeps the scheduler
+at its 100 ms tick. Once an admission finds the receipt table within one
+receipt of `work.max_receipts`, every finished internal receipt is eligible,
+including the newest `work.page_objects` and a scheduled pass's receipt once
+the scheduler has read its result, so neither finished builds and
+reconciliations nor consecutive passes fill the limit themselves. Admission
+records that state, so idle ticks do not count receipts.
 Foreground covers attachment, migration, refresh, metadata mutations,
 owner-requested adaptive advancement and reconciliation of a view that is not
 ready. Maintenance covers collection passes. Background covers serving
@@ -2021,7 +2026,10 @@ A namespace retains at most one member verification context. Only one traversal
 uses it at a time; a second, such as a `collections.run` request during a
 scheduled pass, fails with retryable Busy `member-verifier-active`. Status
 diagnostics and idle checks only glance at the context, so a traversal that
-arrives during one waits for it instead of failing. A traversal that
+arrives during one waits for it instead of failing. A read-only inventory
+check that reuses a cached descriptor does file I/O with the context, so it
+claims the context like a traversal and reports retryable Busy if one holds
+it; a traversal never waits behind that I/O. A traversal that
 reaches a different object while another traversal's proof is still valid for
 the current versions skips that object with retryable Busy
 `member-verifier-retained` before retiring it, instead of discarding the proof.

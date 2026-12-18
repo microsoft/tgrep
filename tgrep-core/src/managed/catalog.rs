@@ -243,9 +243,15 @@ pub struct Namespace {
     pub(super) inventories: super::inventory::Inventories,
     pub(super) observations: Mutex<super::diagnostics::Observations>,
     pub(super) verification: Mutex<Option<super::verification::Verification>>,
-    /// Set while a traversal owns `verification`. Diagnostics, idle checks and
-    /// inventory also lock the cache, but only momentarily.
+    /// Set while a traversal or an inventory check owns `verification`.
+    /// Diagnostics and idle checks also lock the cache, but only momentarily
+    /// and without I/O.
     pub(super) verifying: AtomicBool,
+    /// The last admission found the receipt table at or one short of
+    /// `work.max_receipts`, so finished system receipts retire early.
+    pub(super) receipt_pressure: AtomicBool,
+    /// Where the next scan for finished system receipts resumes.
+    pub(super) system_prune_cursor: AtomicU64,
     pub(super) controls: Mutex<Weak<super::housekeeping::ControlAccess>>,
     pub(crate) maintenance: Mutex<()>,
     pub(crate) metadata_operations: Mutex<()>,
@@ -478,6 +484,8 @@ impl Namespace {
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
             verifying: AtomicBool::new(false),
+            receipt_pressure: AtomicBool::new(false),
+            system_prune_cursor: AtomicU64::new(0),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -562,6 +570,8 @@ impl Namespace {
             observations: Mutex::new(super::diagnostics::Observations::default()),
             verification: Mutex::new(None),
             verifying: AtomicBool::new(false),
+            receipt_pressure: AtomicBool::new(false),
+            system_prune_cursor: AtomicU64::new(0),
             controls: Mutex::new(Weak::new()),
             maintenance: Mutex::new(()),
             metadata_operations: Mutex::new(()),
@@ -1547,6 +1557,12 @@ impl Namespace {
             // pending operations are scheduled passes, so only then are
             // records read.
             let max_receipts = u64::from(limits.max_receipts);
+            // Read by system acknowledgement instead of counting receipts on
+            // every scheduler tick. It starts false when the namespace loads;
+            // a refusal below rolls back the insert but keeps this, so a full
+            // table is retired before the next attempt. Deletions leave it
+            // set, which only retires receipts early.
+            self.receipt_pressure.store(receipts + 1 >= max_receipts, Ordering::Relaxed);
             let shared = u64::from(limits.queue_items) + u64::from(limits.workers);
             let reserve = if (receipts >= max_receipts || queued >= shared) && receipts < max_receipts + COLLECTION_RESERVE && queued < shared + COLLECTION_RESERVE {
                 let collections: u64 = transaction.query_row(

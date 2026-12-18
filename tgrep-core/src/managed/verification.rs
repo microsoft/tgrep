@@ -623,8 +623,9 @@ impl Namespace {
     }
 
     pub(super) fn active_verification(&self) -> Result<Active<'_>> {
-        // Only another traversal makes the slot busy. Observers lock the cache
-        // only momentarily, so a traversal waits for them instead of failing.
+        // Only a traversal or an inventory check makes the slot busy. Other
+        // observers lock the cache only momentarily and without I/O, so a
+        // traversal waits for them instead of failing.
         if self
             .verifying
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -641,6 +642,30 @@ impl Namespace {
             }
         };
         Ok(Active { context, owner })
+    }
+
+    /// Claims the slot without waiting, for work that does I/O under the
+    /// cache lock but must not block a traversal behind that I/O.
+    pub(super) fn try_active_verification(&self) -> Result<Option<Active<'_>>> {
+        if self
+            .verifying
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let owner = &self.verifying;
+        match self.verification.try_lock() {
+            Ok(context) => Ok(Some(Active { context, owner })),
+            Err(TryLockError::WouldBlock) => {
+                owner.store(false, Ordering::Release);
+                Ok(None)
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                owner.store(false, Ordering::Release);
+                Err(Error::corrupt("member verification cache poisoned"))
+            }
+        }
     }
 
     pub(super) fn discard_idle_verification(&self, expired_only: bool) -> Result<bool> {

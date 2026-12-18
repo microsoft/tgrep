@@ -925,6 +925,15 @@ mod tests {
         namespace
             .record_operation_result(&reserved.id, Ok(serde_json::json!({})), false)
             .unwrap();
+        // The scheduler acknowledges on every tick, so many times per pass.
+        // With one receipt to a page, eight calls visit each of the at most
+        // seven receipts (the limit plus the collection reserve) once, from
+        // wherever the scan resumes.
+        let acknowledge = |protected: &[Id]| {
+            for _ in 0..8 {
+                namespace.acknowledge_system_operations(protected).unwrap();
+            }
+        };
         let mut read = None;
         let mut last = None;
         for pass in 0..5 {
@@ -944,9 +953,7 @@ mod tests {
                 ));
             }
             // The scheduler protects queued jobs and the pass it has not read.
-            namespace
-                .acknowledge_system_operations(&[build.id.clone(), collection.id.clone()])
-                .unwrap();
+            acknowledge(&[build.id.clone(), collection.id.clone()]);
             last = Some(collection.id);
         }
         let (read, _reader) = read.unwrap();
@@ -998,8 +1005,9 @@ mod tests {
                 operation.id
             })
             .collect();
-        // The oldest are skipped, not counted against the page.
-        let _reader = namespace.hold_operation(&finished[0]).unwrap();
+        // Held receipts count against a page, and the next call resumes past
+        // them rather than examining them again.
+        let reader = namespace.hold_operation(&finished[0]).unwrap();
         let protected = [build.id.clone(), finished[1].clone()];
         let pruned = |ids: &[Id]| {
             ids.iter()
@@ -1010,8 +1018,15 @@ mod tests {
                 })
                 .count()
         };
-        // Five are past the newest two; each call prunes at most a page.
-        for (page, expected, full) in [(1, 2, true), (2, 4, true), (3, 5, false), (4, 5, false)] {
+        // Five are past the newest two; each call examines at most a page and
+        // reports more only when it retired a full one.
+        for (page, expected, full) in [
+            (1, 0, false),
+            (2, 1, false),
+            (3, 3, true),
+            (4, 5, true),
+            (5, 5, false),
+        ] {
             assert_eq!(
                 namespace.acknowledge_system_operations(&protected).unwrap(),
                 full,
@@ -1019,15 +1034,48 @@ mod tests {
             );
             assert_eq!(pruned(&finished), expected, "page {page}");
         }
-        for kept in [
-            &build.id,
-            &finished[0],
-            &finished[1],
-            &finished[7],
-            &finished[8],
-        ] {
+        // The scan starts over once it reaches the end, so receipts released
+        // after it passed them still retire.
+        drop(reader);
+        for _ in 0..2 {
+            namespace
+                .acknowledge_system_operations(std::slice::from_ref(&build.id))
+                .unwrap();
+        }
+        assert_eq!(pruned(&finished), 7);
+        for kept in [&build.id, &finished[7], &finished[8]] {
             namespace.operation(kept).unwrap();
         }
+    }
+
+    #[test]
+    fn finished_internal_receipts_retire_early_once_admission_reaches_the_receipt_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 16;
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let accept = |token: &str| {
+            namespace.accept_system_operation(
+                Token::parse(token).unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+        };
+        // Finished builds and reconciliations are kept a page behind the
+        // newest receipt, which here is more than the limit allows.
+        for token in ["build-0", "build-1"] {
+            let operation = accept(token).unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+        }
+        let error = accept("build-2").unwrap_err();
+        assert_eq!(error.reason_code, "operation-receipt-limit", "{error:?}");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        accept("build-2").unwrap();
     }
 
     #[test]
@@ -1788,8 +1836,9 @@ mod tests {
     #[test]
     fn a_collection_cancelled_before_it_runs_finishes_cancelled() {
         // Without protected roots the cancellation is first seen when the
-        // reservation is refused; with them, while the roots resolve.
-        for protect in [false, true] {
+        // verifier or the reservation is refused; with them, while the roots
+        // resolve.
+        for (protect, verifying) in [(false, false), (false, true), (true, false)] {
             let original = [b'a'; 8192];
             let (temp, namespace, _object, path) = authenticated_fixture(&original);
             let policy = namespace.policy().unwrap();
@@ -1812,7 +1861,10 @@ mod tests {
                 )
                 .unwrap();
             assert!(namespace.cancel_operation(&operation.id).unwrap().cancelled);
+            // Another traversal holds the verifier.
+            let traversal = verifying.then(|| namespace.active_verification().unwrap());
             let result = namespace.collect_pass(&operation.id, &request).unwrap();
+            drop(traversal);
             assert!(result.cancelled, "{result:?}");
             assert_eq!(result.examined, 0, "{result:?}");
             assert!(!result.verification_context_retained);
@@ -1846,7 +1898,19 @@ mod tests {
             let owner = namespace.active_verification().unwrap();
             let competing = namespace.active_verification().err().unwrap();
             assert_eq!(competing.reason_code, "member-verifier-active");
+            assert!(namespace.try_active_verification().unwrap().is_none());
             drop(owner);
+            // An inventory check claims the slot like a traversal, so a
+            // traversal fails instead of waiting behind the check's I/O.
+            let inventory = namespace.try_active_verification().unwrap().unwrap();
+            assert!(
+                namespace
+                    .verifying
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            let competing = namespace.active_verification().err().unwrap();
+            assert_eq!(competing.reason_code, "member-verifier-active");
+            drop(inventory);
             // Diagnostics and idle checks lock the cache like this, briefly.
             let observer = namespace.verification.lock().unwrap();
             let worker = scope.spawn(|| namespace.collect_pass(&operation.id, &request));
@@ -3699,7 +3763,9 @@ impl Namespace {
         }
         progress.cancelled |= cancelled;
         // A pass cancelled or out of budget before it holds the verifier and a
-        // reservation finishes without them and leaves the cursor where it was.
+        // reservation finishes without them and leaves the cursor where it
+        // was, including when resolving the last protected root spent the
+        // budget or saw the cancellation.
         let unreserved = |mut progress: CollectionProgress, cursor| {
             progress.next = Some(cursor);
             progress.elapsed_nanos = Some(
@@ -3711,10 +3777,17 @@ impl Namespace {
             self.save_collection_progress(operation, &mut progress, true)?;
             Ok(progress)
         };
-        let Some(protected) = protected else {
+        let Some(protected) = protected.filter(|_| !progress.cancelled && resolution < budget)
+        else {
             return unreserved(progress, cursor);
         };
-        let mut verification = self.active_verification()?;
+        let mut verification = match self.active_verification() {
+            Ok(verification) => verification,
+            Err(_) if self.operation(operation)?.cancelled => {
+                return unreserved(progress, cursor);
+            }
+            Err(error) => return Err(error),
+        };
         let permit = match self.reserve(
             operation,
             None,

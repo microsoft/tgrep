@@ -1890,8 +1890,9 @@ due. This trades a bounded scheduling lag for less catalog I/O competing with
 running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, in three
-classes. One more entry is reserved for a queued collection pass, whether it
-arrived before or after the backlog. Durable acceptance likewise admits
+classes. One more entry is reserved for the scheduler's own collection pass,
+whether it arrived before or after the backlog; owner-requested collection
+takes an ordinary entry. Durable acceptance likewise admits
 `work.queue_items` plus `work.workers` other operations and up to two
 scheduled collection passes beyond them, one running and one waiting, so a
 full backlog cannot shut out the pass that frees storage. The same two pending
@@ -1904,7 +1905,9 @@ job, and those readers are bounded by `work.max_receipts` plus the same two
 entries, so jobs that fill the receipt limit cannot keep an admitted pass from
 being queued. Finished internal receipts are pruned past the newest
 `work.page_objects` even while a long build or reconciliation is still
-running, so receipts that finish beside it do not fill the limit. While the
+running, so receipts that finish beside it do not fill the limit; each
+scheduler tick prunes at most `work.page_objects` of them, and a full page
+keeps the scheduler at its 100 ms tick until the backlog drains. While the
 receipt table is full, a finished scheduled pass's receipt is also retired
 once the scheduler has read its result, even among the newest
 `work.page_objects`, so consecutive passes do not fill the limit themselves.

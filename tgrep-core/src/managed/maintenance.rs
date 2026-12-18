@@ -1216,7 +1216,13 @@ impl Namespace {
             }
         }
         self.transaction(|transaction| {
-            transaction.execute("DELETE FROM refs WHERE source_kind IN ('migration','builder','predecessor','attachment') AND source_id=?1", [id])?;
+            transaction.execute(
+                &format!(
+                    "DELETE FROM refs WHERE source_kind IN ({}) AND source_id=?1",
+                    super::OPERATION_REFERENCE_KINDS
+                ),
+                [id],
+            )?;
             Self::save_operation(transaction, &operation)
         })?;
         Ok(true)

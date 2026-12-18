@@ -226,12 +226,17 @@ impl Namespace {
         Ok(())
     }
 
+    /// Returns whether a full page of finished receipts was pruned, so more
+    /// may remain for the next call.
     pub fn acknowledge_system_operations(&self, protected: &[Id]) -> Result<bool> {
         // A finished receipt that still protects preparation or a reference.
-        const REFERENCED: &str = "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_id=operations.id))";
+        let referenced = format!(
+            "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
+            super::OPERATION_REFERENCE_KINDS
+        );
         let work = self.policy()?.policy.work;
         let keep = work.page_objects.max(1);
-        let (through, finished) = self.read(|connection| {
+        let (through, retained, pressure) = self.read(|connection| {
             let retained = connection
                 .query_row(
                     "SELECT coalesce(max(sequence),0) FROM operations WHERE scope=?1",
@@ -255,61 +260,67 @@ impl Namespace {
                     through = through.min(sequence.saturating_sub(1));
                 }
             }
-            // Under receipt pressure a finished scheduled pass leaves even the
-            // newest `keep`: the scheduler reads its result before it stops
-            // protecting it, and its fresh token is never replayed.
-            let mut statement = connection.prepare(&format!(
-                "SELECT id, sequence FROM operations WHERE scope=?1 AND (sequence<=?2 OR (?3 AND json_extract(record,'$.kind')='collection')) AND state IN ('completed','cancelled','failed') AND NOT {REFERENCED}"
-            ))?;
-            let finished = statement
-                .query_map(
-                    params![self.instance().as_str(), sql_integer(retained)?, pressure],
-                    |row| Ok((row.get::<_, String>(0)?, unsigned(row, 1)?)),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((through, finished))
+            Ok((through, retained, pressure))
         })?;
-        let acknowledged = match self.acknowledge_operations(self.instance(), through) {
-            Ok(_) => true,
-            Err(error) if error.category == super::ErrorCategory::Busy => false,
+        match self.acknowledge_operations(self.instance(), through) {
+            Ok(_) => {}
+            Err(error) if error.category == super::ErrorCategory::Busy => {}
             Err(error) => return Err(error),
-        };
+        }
         // A queued or running job holds the watermark below its own receipt,
         // so receipts that finish behind a long build or reconciliation would
         // otherwise fill `work.max_receipts` and refuse all later work,
         // collection included. They go one at a time, under the checks the
-        // watermark applies. The newest `keep` stay, so a deleted receipt's
+        // watermark applies, at most a page per call so a long backlog does
+        // not hold the caller. The newest `keep` stay, so a deleted receipt's
         // sequence is not allocated again, except that a consumed scheduled
         // pass retired under pressure may lend its sequence to the next system
         // operation; system replays are found by token, and the scheduler's
         // tokens are fresh, so nothing resolves through that sequence.
+        // Under receipt pressure a finished scheduled pass leaves even the
+        // newest `keep`: the scheduler reads its result before it stops
+        // protecting it.
+        let protected: std::collections::HashSet<&Id> = protected.iter().collect();
+        // Held through the deletion, so no read can start on a chosen receipt.
         let readers = self
             .operation_readers
             .lock()
             .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
-        let finished: Vec<_> = finished
-            .into_iter()
-            .filter(|(id, sequence)| {
-                (!acknowledged || *sequence > through)
-                    && !protected.iter().any(|protected| protected.as_str() == id)
-                    && !readers.keys().any(|reader| reader.as_str() == id)
-            })
-            .collect();
+        let finished = self.read(|connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT id FROM operations WHERE scope=?1 AND (sequence<=?2 OR (?3 AND json_extract(record,'$.kind')='collection')) AND state IN ('completed','cancelled','failed') AND NOT {referenced} ORDER BY sequence"
+            ))?;
+            let mut rows = statement.query(params![
+                self.instance().as_str(),
+                sql_integer(retained)?,
+                pressure
+            ])?;
+            let mut finished = Vec::new();
+            while finished.len() < keep as usize
+                && let Some(row) = rows.next()?
+            {
+                let id = Id::parse(row.get::<_, String>(0)?)?;
+                if !protected.contains(&id) && !readers.contains_key(&id) {
+                    finished.push(id);
+                }
+            }
+            Ok(finished)
+        })?;
         if finished.is_empty() {
-            return Ok(acknowledged);
+            return Ok(false);
         }
         let pruned = self.transaction(|transaction| {
-            for (id, _) in &finished {
+            for id in &finished {
                 transaction.execute(
-                    &format!("DELETE FROM operations WHERE id=?1 AND NOT {REFERENCED}"),
-                    [id],
+                    &format!("DELETE FROM operations WHERE id=?1 AND NOT {referenced}"),
+                    [id.as_str()],
                 )?;
             }
             Ok(())
         });
         match pruned {
-            Ok(()) => Ok(acknowledged),
-            Err(error) if error.category == super::ErrorCategory::Busy => Ok(acknowledged),
+            Ok(()) => Ok(finished.len() == keep as usize),
+            Err(error) if error.category == super::ErrorCategory::Busy => Ok(false),
             Err(error) => Err(error),
         }
     }

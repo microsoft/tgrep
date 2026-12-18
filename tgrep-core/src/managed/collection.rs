@@ -967,6 +967,70 @@ mod tests {
     }
 
     #[test]
+    fn finished_receipts_behind_a_long_build_are_pruned_a_page_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 2;
+        policy.work.max_receipts = 64;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let build = namespace
+            .accept_system_operation(
+                Token::parse("build").unwrap(),
+                "build",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        let _running = namespace.hold_operation(&build.id).unwrap();
+        let finished: Vec<_> = (0..9)
+            .map(|index| {
+                let operation = namespace
+                    .accept_system_operation(
+                        Token::parse(format!("finished-{index}")).unwrap(),
+                        "build",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                namespace
+                    .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                    .unwrap();
+                operation.id
+            })
+            .collect();
+        // The oldest are skipped, not counted against the page.
+        let _reader = namespace.hold_operation(&finished[0]).unwrap();
+        let protected = [build.id.clone(), finished[1].clone()];
+        let pruned = |ids: &[Id]| {
+            ids.iter()
+                .filter(|id| {
+                    namespace
+                        .operation(id)
+                        .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+                })
+                .count()
+        };
+        // Five are past the newest two; each call prunes at most a page.
+        for (page, expected, full) in [(1, 2, true), (2, 4, true), (3, 5, false), (4, 5, false)] {
+            assert_eq!(
+                namespace.acknowledge_system_operations(&protected).unwrap(),
+                full,
+                "page {page}"
+            );
+            assert_eq!(pruned(&finished), expected, "page {page}");
+        }
+        for kept in [
+            &build.id,
+            &finished[0],
+            &finished[1],
+            &finished[7],
+            &finished[8],
+        ] {
+            namespace.operation(kept).unwrap();
+        }
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

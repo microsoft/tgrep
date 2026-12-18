@@ -614,6 +614,9 @@ struct QueuedJob {
     id: Id,
     at: Instant,
     due: Instant,
+    /// An instance-scoped scheduled collection pass, which may take the
+    /// reserved entry.
+    scheduled: bool,
 }
 
 impl JobQueueState {
@@ -628,24 +631,33 @@ impl JobQueueState {
     }
 
     /// Queues the job unless `capacity` jobs are queued. One entry past it is
-    /// reserved for maintenance, so a full foreground backlog cannot keep the
-    /// maintenance worker idle. The first queued maintenance job holds that
-    /// entry whether it arrived before or after the shared backlog.
+    /// reserved for the scheduler's own collection pass, so neither a full
+    /// foreground backlog nor owner-requested collection can keep it out of
+    /// the maintenance worker. The queued scheduled pass holds that entry
+    /// whether it arrived before or after the rest of the backlog.
     fn push(
         &mut self,
         id: Id,
         class: JobClass,
+        scheduled: bool,
         at: Instant,
         capacity: usize,
         remaining: Duration,
     ) -> bool {
-        let reserved = class == JobClass::Maintenance
-            || !self.queued[JobClass::Maintenance.index()].is_empty();
+        let reserved = scheduled
+            || self.queued[JobClass::Maintenance.index()]
+                .iter()
+                .any(|job| job.scheduled);
         if self.len() >= capacity + usize::from(reserved) {
             return false;
         }
         let due = at.checked_add(class.delay(remaining)).unwrap_or(at);
-        self.queued[class.index()].push_back(QueuedJob { id, at, due });
+        self.queued[class.index()].push_back(QueuedJob {
+            id,
+            at,
+            due,
+            scheduled,
+        });
         true
     }
 
@@ -712,10 +724,15 @@ impl JobQueue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push(&self, id: Id, class: JobClass, remaining: Duration) -> bool {
-        let pushed = self
-            .lock()
-            .push(id, class, Instant::now(), self.capacity, remaining);
+    fn push(&self, id: Id, class: JobClass, scheduled: bool, remaining: Duration) -> bool {
+        let pushed = self.lock().push(
+            id,
+            class,
+            scheduled,
+            Instant::now(),
+            self.capacity,
+            remaining,
+        );
         if pushed {
             // Workers wait for different classes, so wake them all.
             self.available.notify_all();
@@ -1775,11 +1792,15 @@ impl State {
             operation.id.clone(),
             self.namespace.hold_operation(&operation.id)?,
         );
-        if !self.jobs.push(
-            operation.id.clone(),
-            JobClass::of(operation, self.namespace.instance()),
-            remaining,
-        ) {
+        let class = JobClass::of(operation, self.namespace.instance());
+        // The predicate admission uses for its collection reserve: only the
+        // scheduler submits collection under the instance scope.
+        let scheduled =
+            class == JobClass::Maintenance && operation.token.scope == *self.namespace.instance();
+        if !self
+            .jobs
+            .push(operation.id.clone(), class, scheduled, remaining)
+        {
             queued.remove(&operation.id);
             // Acceptance is durable; the bounded scheduler will retry it.
         }
@@ -3190,14 +3211,16 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                         None => false,
                     };
                     let collection_running = collection.as_ref().is_some_and(|id| scheduler.jobs.running(id));
-                    let acknowledged = (|| -> Result<()> {
+                    let acknowledged = (|| -> Result<bool> {
                         let queued = scheduler.queued.lock().map_err(|_| Error::corrupt("job registry poisoned"))?;
                         let mut protected: Vec<Id> = queued.keys().cloned().collect();
                         protected.extend(collection.iter().cloned());
-                        scheduler.namespace.acknowledge_system_operations(&protected)?;
-                        Ok(())
+                        Ok(scheduler.namespace.acknowledge_system_operations(&protected)?)
                     })();
-                    failures.check("acknowledge", acknowledged);
+                    // A full page means the backlog may continue, so the next tick
+                    // stays at the full cadence until it drains.
+                    if matches!(acknowledged, Ok(true)) { quiet = false; }
+                    failures.check("acknowledge", acknowledged.map(|_| ()));
                     let enabled = policy.policy.collection.on_pressure
                         || matches!(policy.policy.collection.schedule, managed::policy::Schedule::Periodic { .. });
                     let mut pressure = false;
@@ -4253,10 +4276,18 @@ mod scheduling_tests {
         let [verify, collection, client, late] = job_ids();
         let base = Instant::now();
         let mut queue = JobQueueState::default();
-        assert!(queue.push(verify.clone(), JobClass::Background, base, 8, Duration::MAX));
+        assert!(queue.push(
+            verify.clone(),
+            JobClass::Background,
+            false,
+            base,
+            8,
+            Duration::MAX
+        ));
         assert!(queue.push(
             collection.clone(),
             JobClass::Maintenance,
+            false,
             base,
             8,
             Duration::MAX
@@ -4265,6 +4296,7 @@ mod scheduling_tests {
         assert!(queue.push(
             client.clone(),
             JobClass::Foreground,
+            false,
             later,
             8,
             Duration::MAX
@@ -4273,7 +4305,14 @@ mod scheduling_tests {
         assert_eq!(queue.pop(), Some((client, JobClass::Foreground)));
         // Verification became due at 600 s, ahead of foreground work queued later.
         let after = base + Duration::from_secs(601);
-        assert!(queue.push(late.clone(), JobClass::Foreground, after, 8, Duration::MAX));
+        assert!(queue.push(
+            late.clone(),
+            JobClass::Foreground,
+            false,
+            after,
+            8,
+            Duration::MAX
+        ));
         assert_eq!(queue.pop(), Some((verify, JobClass::Background)));
         assert_eq!(queue.pop(), Some((late, JobClass::Foreground)));
         // Shared workers never take collection, however long it has waited.
@@ -4282,28 +4321,60 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn job_queue_breaks_ties_toward_higher_classes_and_reserves_a_collection_entry() {
+    fn job_queue_breaks_ties_toward_higher_classes_and_reserves_an_entry_for_the_scheduled_pass() {
         let [verify, first, second, collection] = job_ids();
         let base = Instant::now();
         let tie = base + JobClass::Background.delay(Duration::MAX);
         let mut queue = JobQueueState::default();
-        assert!(queue.push(verify.clone(), JobClass::Background, base, 3, Duration::MAX));
-        assert!(queue.push(first.clone(), JobClass::Foreground, tie, 3, Duration::MAX));
-        assert!(queue.push(second.clone(), JobClass::Foreground, tie, 3, Duration::MAX));
-        assert_eq!(queue.len(), 3);
-        let overflow = Id::parse("f".repeat(32)).unwrap();
-        for class in JobClass::SHARED {
-            assert!(!queue.push(overflow.clone(), class, tie, 3, Duration::MAX));
-        }
-        // A full shared backlog still leaves room for one collection.
         assert!(queue.push(
-            collection.clone(),
-            JobClass::Maintenance,
+            verify.clone(),
+            JobClass::Background,
+            false,
+            base,
+            3,
+            Duration::MAX
+        ));
+        assert!(queue.push(
+            first.clone(),
+            JobClass::Foreground,
+            false,
             tie,
             3,
             Duration::MAX
         ));
-        assert!(!queue.push(overflow, JobClass::Maintenance, tie, 3, Duration::MAX));
+        assert!(queue.push(
+            second.clone(),
+            JobClass::Foreground,
+            false,
+            tie,
+            3,
+            Duration::MAX
+        ));
+        assert_eq!(queue.len(), 3);
+        let overflow = Id::parse("f".repeat(32)).unwrap();
+        for class in JobClass::ALL {
+            assert!(!queue.push(overflow.clone(), class, false, tie, 3, Duration::MAX));
+        }
+        // A full backlog still leaves room for the scheduler's own pass, but
+        // not for owner-requested collection.
+        assert!(queue.push(
+            collection.clone(),
+            JobClass::Maintenance,
+            true,
+            tie,
+            3,
+            Duration::MAX
+        ));
+        for scheduled in [false, true] {
+            assert!(!queue.push(
+                overflow.clone(),
+                JobClass::Maintenance,
+                scheduled,
+                tie,
+                3,
+                Duration::MAX
+            ));
+        }
         assert_eq!(queue.pop(), Some((first, JobClass::Foreground)));
         assert_eq!(queue.pop(), Some((second, JobClass::Foreground)));
         assert_eq!(queue.pop(), Some((verify, JobClass::Background)));
@@ -4312,18 +4383,60 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn job_queue_reserves_the_collection_entry_when_collection_arrives_first() {
+    fn job_queue_holds_the_reserved_entry_for_the_scheduled_pass_whatever_arrives_first() {
         let [collection, first, second, third] = job_ids();
         let at = Instant::now();
-        let mut queue = JobQueueState::default();
-        assert!(queue.push(collection, JobClass::Maintenance, at, 3, Duration::MAX));
-        for id in [first, second, third] {
-            assert!(queue.push(id, JobClass::Foreground, at, 3, Duration::MAX));
-        }
         let overflow = Id::parse("f".repeat(32)).unwrap();
-        for class in JobClass::ALL {
-            assert!(!queue.push(overflow.clone(), class, at, 3, Duration::MAX));
+        let mut queue = JobQueueState::default();
+        assert!(queue.push(
+            collection.clone(),
+            JobClass::Maintenance,
+            true,
+            at,
+            3,
+            Duration::MAX
+        ));
+        for id in [first.clone(), second.clone(), third.clone()] {
+            assert!(queue.push(id, JobClass::Foreground, false, at, 3, Duration::MAX));
         }
+        for class in JobClass::ALL {
+            for scheduled in [false, true] {
+                assert!(!queue.push(overflow.clone(), class, scheduled, at, 3, Duration::MAX));
+            }
+        }
+        assert_eq!(queue.len(), 4);
+
+        // Owner-requested collection queued first takes an ordinary entry and
+        // leaves the reserved one to the scheduled pass.
+        let mut queue = JobQueueState::default();
+        assert!(queue.push(
+            overflow.clone(),
+            JobClass::Maintenance,
+            false,
+            at,
+            3,
+            Duration::MAX
+        ));
+        for id in [first, second] {
+            assert!(queue.push(id, JobClass::Foreground, false, at, 3, Duration::MAX));
+        }
+        assert!(!queue.push(
+            third.clone(),
+            JobClass::Foreground,
+            false,
+            at,
+            3,
+            Duration::MAX
+        ));
+        assert!(!queue.push(third, JobClass::Maintenance, false, at, 3, Duration::MAX));
+        assert!(queue.push(
+            collection,
+            JobClass::Maintenance,
+            true,
+            at,
+            3,
+            Duration::MAX
+        ));
         assert_eq!(queue.len(), 4);
     }
 
@@ -4332,17 +4445,32 @@ mod scheduling_tests {
         let [early, verify, late, unknown] = job_ids();
         let base = Instant::now();
         let mut queue = JobQueueState::default();
-        assert!(queue.push(early.clone(), JobClass::Foreground, base, 8, Duration::MAX));
+        assert!(queue.push(
+            early.clone(),
+            JobClass::Foreground,
+            false,
+            base,
+            8,
+            Duration::MAX
+        ));
         let second = base + Duration::from_secs(1);
         assert!(queue.push(
             verify.clone(),
             JobClass::Background,
+            false,
             second,
             8,
             Duration::MAX
         ));
         let third = base + Duration::from_secs(2);
-        assert!(queue.push(late.clone(), JobClass::Foreground, third, 8, Duration::MAX));
+        assert!(queue.push(
+            late.clone(),
+            JobClass::Foreground,
+            false,
+            third,
+            8,
+            Duration::MAX
+        ));
         assert!(!queue.promote(&unknown, JobClass::Foreground));
         assert!(queue.promote(&verify, JobClass::Foreground));
         assert!(!queue.promote(&verify, JobClass::Foreground));
@@ -4394,12 +4522,19 @@ mod scheduling_tests {
             let lifetime = Duration::from_millis(lifetime_ms);
             let base = Instant::now();
             let mut queue = JobQueueState::default();
-            assert!(queue.push(verify.clone(), JobClass::Background, base, 2, lifetime));
+            assert!(queue.push(
+                verify.clone(),
+                JobClass::Background,
+                false,
+                base,
+                2,
+                lifetime
+            ));
             let step = lifetime / 100;
             // One free worker sees a fresh short foreground job on every turn.
             for tick in 1..=26 {
                 let at = base + step * tick;
-                assert!(queue.push(client.clone(), JobClass::Foreground, at, 2, lifetime));
+                assert!(queue.push(client.clone(), JobClass::Foreground, false, at, 2, lifetime));
                 if tick <= 25 {
                     assert_eq!(queue.pop(), Some((client.clone(), JobClass::Foreground)));
                 } else {
@@ -4418,6 +4553,7 @@ mod scheduling_tests {
         assert!(queue.push(
             long,
             JobClass::Background,
+            false,
             base,
             4,
             Duration::from_secs(120)
@@ -4427,6 +4563,7 @@ mod scheduling_tests {
         assert!(queue.push(
             late.clone(),
             JobClass::Background,
+            false,
             at,
             4,
             Duration::from_secs(2)
@@ -4434,6 +4571,7 @@ mod scheduling_tests {
         assert!(queue.push(
             client,
             JobClass::Foreground,
+            false,
             at + Duration::from_secs(1),
             4,
             Duration::MAX
@@ -4443,7 +4581,14 @@ mod scheduling_tests {
             JobClass::Background.delay(Duration::from_secs(8)),
             Duration::from_secs(2)
         );
-        assert!(queue.push(expired.clone(), JobClass::Background, at, 4, Duration::ZERO));
+        assert!(queue.push(
+            expired.clone(),
+            JobClass::Background,
+            false,
+            at,
+            4,
+            Duration::ZERO
+        ));
         assert_eq!(queue.pop(), Some((expired, JobClass::Background)));
     }
 
@@ -4452,9 +4597,9 @@ mod scheduling_tests {
         let [first, second, third, absent] = job_ids();
         let queue = JobQueue::new(2);
         assert!(queue.pop(None, Duration::from_millis(1)).is_none());
-        assert!(queue.push(first.clone(), JobClass::Background, Duration::MAX));
-        assert!(queue.push(second.clone(), JobClass::Foreground, Duration::MAX));
-        assert!(!queue.push(third, JobClass::Foreground, Duration::MAX));
+        assert!(queue.push(first.clone(), JobClass::Background, false, Duration::MAX));
+        assert!(queue.push(second.clone(), JobClass::Foreground, false, Duration::MAX));
+        assert!(!queue.push(third, JobClass::Foreground, false, Duration::MAX));
         let running = queue.pop(None, Duration::from_millis(1)).unwrap();
         assert_eq!(running.id(), &second);
         assert!(queue.running(&second));
@@ -4486,8 +4631,8 @@ mod scheduling_tests {
     fn maintenance_worker_alone_takes_collection_while_shared_workers_are_busy() {
         let [client, collection, verify, next] = job_ids();
         let queue = JobQueue::new(3);
-        assert!(queue.push(client.clone(), JobClass::Foreground, Duration::MAX));
-        assert!(queue.push(verify.clone(), JobClass::Background, Duration::MAX));
+        assert!(queue.push(client.clone(), JobClass::Foreground, false, Duration::MAX));
+        assert!(queue.push(verify.clone(), JobClass::Background, false, Duration::MAX));
         assert!(
             queue
                 .pop(Some(JobClass::Maintenance), Duration::from_millis(1))
@@ -4502,7 +4647,12 @@ mod scheduling_tests {
                     .map(|job| job.id().clone())
             });
             // The busy shared worker's pass must not delay the lane.
-            assert!(queue.push(collection.clone(), JobClass::Maintenance, Duration::MAX));
+            assert!(queue.push(
+                collection.clone(),
+                JobClass::Maintenance,
+                false,
+                Duration::MAX
+            ));
             waiter.join().unwrap()
         });
         assert_eq!(waiter, Some(collection));
@@ -4510,7 +4660,7 @@ mod scheduling_tests {
         assert_eq!(queue.snapshot()["queued"]["background"]["depth"], 1);
         // A free shared worker takes the verification and leaves the next
         // collection for the maintenance worker.
-        assert!(queue.push(next.clone(), JobClass::Maintenance, Duration::MAX));
+        assert!(queue.push(next.clone(), JobClass::Maintenance, false, Duration::MAX));
         let verification = queue.pop(None, Duration::from_millis(1)).unwrap();
         assert_eq!(verification.id(), &verify);
         assert!(queue.pop(None, Duration::from_millis(1)).is_none());

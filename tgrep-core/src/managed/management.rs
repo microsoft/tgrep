@@ -251,13 +251,17 @@ impl Namespace {
                 [self.instance().as_str()],
                 |row| unsigned(row, 0),
             )?;
+            // Receipts retired out of order leave gaps in the sequence, so the
+            // cutoff is the newest receipt outside the newest `keep` rather
+            // than `keep` below the highest sequence.
             let retained = connection
                 .query_row(
-                    "SELECT coalesce(max(sequence),0) FROM operations WHERE scope=?1",
-                    [self.instance().as_str()],
+                    "SELECT sequence FROM operations WHERE scope=?1 ORDER BY sequence DESC LIMIT 1 OFFSET ?2",
+                    params![self.instance().as_str(), keep],
                     |row| unsigned(row, 0),
-                )?
-                .saturating_sub(u64::from(keep));
+                )
+                .optional()?
+                .unwrap_or(0);
             let mut through = retained;
             for id in protected {
                 let sequence: Option<u64> = connection

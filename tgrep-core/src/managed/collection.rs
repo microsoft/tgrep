@@ -1170,6 +1170,53 @@ mod tests {
     }
 
     #[test]
+    fn pruning_keeps_the_newest_receipts_after_out_of_order_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.page_objects = 3;
+        policy.work.max_receipts = 5;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let finished = |token: &str| {
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+            operation.id
+        };
+        let present = |id: &Id| namespace.operation(id).is_ok();
+        // The fifth admission reaches the limit, and the middle receipts
+        // retire by ID, leaving sequences 1 and 5.
+        let receipts: Vec<_> = (0..5)
+            .map(|index| finished(&format!("pass-{index}")))
+            .collect();
+        for id in &receipts[1..4] {
+            assert!(namespace.retire_system_operation(id).unwrap());
+        }
+        // Admitted below the limit, sequence 6 clears the pressure, and
+        // sequences 1, 5 and 6 are the newest three.
+        let sixth = finished("pass-5");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        for id in [&receipts[0], &receipts[4], &sixth] {
+            assert!(present(id));
+        }
+        // A fourth receipt puts sequence 1 outside them.
+        let seventh = finished("pass-6");
+        namespace.acknowledge_system_operations(&[]).unwrap();
+        assert!(!present(&receipts[0]));
+        for id in [&receipts[4], &sixth, &seventh] {
+            assert!(present(id));
+        }
+    }
+
+    #[test]
     fn a_reader_pin_pauses_on_the_retained_proof_instead_of_discarding_it() {
         let (_temp, namespace, object, _path) = authenticated_fixture(&vec![b'a'; 128 * 1024 + 17]);
         retain_proofs_for_a_day(&namespace, None);

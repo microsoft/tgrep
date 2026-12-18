@@ -1358,14 +1358,15 @@ impl Namespace {
                 counts.receipts += self.transaction(|transaction| {
                     let blocked: bool = transaction.query_row(
                         &format!(
-                            "SELECT EXISTS(SELECT 1 FROM reservations WHERE operation_id=?1)
-                             OR EXISTS(SELECT 1 FROM objects WHERE state='preparing' AND json_extract(record,'$.operation')=?1)
-                             OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=?1)",
-                            super::OPERATION_REFERENCE_KINDS
+                            "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1 AND {})",
+                            super::management::referenced_operation()
                         ),
-                        [id], |row| row.get(0),
+                        [id],
+                        |row| row.get(0),
                     )?;
-                    if blocked { return Ok(0); }
+                    if blocked {
+                        return Ok(0);
+                    }
                     Ok(transaction.execute("DELETE FROM operations WHERE id=?1", [id])? as u32)
                 })?;
             }

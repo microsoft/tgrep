@@ -1170,6 +1170,64 @@ mod tests {
     }
 
     #[test]
+    fn a_replayed_finished_receipt_is_held_before_retirement_can_reach_it() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = crate::managed::policy::fixture_policy();
+        policy.work.max_receipts = 2;
+        let namespace =
+            Namespace::initialize_identity(&"a".repeat(64), temp.path(), policy).unwrap();
+        namespace.activate().unwrap();
+        let finished = |token: &str| {
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace
+                .record_operation_result(&operation.id, Ok(serde_json::json!({})), false)
+                .unwrap();
+            operation.id
+        };
+        // The second admission reaches the limit, so the finished first
+        // receipt retires as soon as nothing reads it.
+        let replayed = finished("legacy-attach");
+        finished("other");
+        let (held, retired) = std::thread::scope(|scope| {
+            let serial = namespace.system_operations.lock().unwrap();
+            let namespace = &namespace;
+            let worker = scope.spawn(move || {
+                namespace.accept_held_system_operation(
+                    Token::parse("legacy-attach").unwrap(),
+                    "build",
+                    serde_json::json!({}),
+                )
+            });
+            // Parked before its replay lookup, the acceptance already owns
+            // the registry every receipt deletion takes.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while namespace.operation_readers.try_lock().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "acceptance did not hold the reader registry through its lookup"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = &replayed;
+            let retirement = scope.spawn(move || namespace.retire_system_operation(id));
+            drop(serial);
+            (worker.join().unwrap(), retirement.join().unwrap())
+        });
+        let (operation, _receipt) = held.unwrap();
+        assert_eq!(operation.id, replayed);
+        assert_eq!(operation.state, OperationState::Completed);
+        assert!(!retired.unwrap());
+        assert!(namespace.operation(&replayed).is_ok());
+    }
+
+    #[test]
     fn pruning_keeps_the_newest_receipts_after_out_of_order_retirement() {
         let temp = tempfile::tempdir().unwrap();
         let mut policy = crate::managed::policy::fixture_policy();
@@ -1273,6 +1331,79 @@ mod tests {
             namespace
                 .operation(&migration.id)
                 .is_err_and(|error| error.reason_code == "operation-receipt-unavailable")
+        );
+    }
+
+    #[test]
+    fn the_receipt_reference_check_finds_preparing_objects_through_the_operation_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        let plan = namespace
+            .read(|connection| {
+                let mut statement = connection.prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM operations WHERE id=?1 AND {}",
+                    crate::managed::management::referenced_operation()
+                ))?;
+                let details = statement
+                    .query_map(["operation"], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(details)
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.starts_with("SEARCH objects USING INDEX objects_operation")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_pass_saving_after_recovery_keeps_the_recovered_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            crate::managed::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let operation = namespace
+            .accept_system_operation(
+                Token::parse("cancelled-collection").unwrap(),
+                "collection",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        // The pass saw the cancellation while resolving protected roots and
+        // has not reserved yet, so recovery resolves the receipt first.
+        namespace.cancel_operation(&operation.id).unwrap();
+        let recovered = namespace
+            .recover_pass(Some(crate::managed::RecoveryCursor {
+                phase: 4,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(recovered.operations_recovered, 1, "{recovered:?}");
+
+        let mut progress = CollectionProgress {
+            cancelled: true,
+            ..CollectionProgress::default()
+        };
+        let error = namespace
+            .save_collection_progress(&operation.id, &mut progress, true)
+            .unwrap_err();
+        assert_eq!(error.reason_code, "interrupted-operation", "{error:?}");
+        let receipt = namespace.operation(&operation.id).unwrap();
+        assert_eq!(receipt.state, OperationState::Cancelled);
+        assert!(receipt.result.is_none(), "{:?}", receipt.result);
+        assert_eq!(
+            receipt.error.as_ref().unwrap()["reason_code"],
+            "interrupted-operation"
         );
     }
 
@@ -3835,6 +3966,10 @@ impl Namespace {
         })
     }
 
+    /// Saves the pass's progress and, when `finished`, its result. The first
+    /// terminal outcome wins: before the pass reserves, recovery may resolve a
+    /// cancelled receipt with an error, which this returns instead of saving.
+    /// The reservation keeps recovery away once the pass holds it.
     fn save_collection_progress(
         &self,
         operation: &Id,
@@ -3848,6 +3983,12 @@ impl Namespace {
                 |row| row.get(0),
             )?;
             let mut record: OperationRecord = serde_json::from_str(&encoded)?;
+            if let Some(error) = record.error {
+                return Err(serde_json::from_value::<Error>(error)?);
+            }
+            if let Some(result) = record.result {
+                return Ok(serde_json::from_value(result)?);
+            }
             let mut next = progress.clone();
             if record.cancelled {
                 next.cancelled = true;

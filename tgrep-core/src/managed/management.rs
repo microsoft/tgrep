@@ -29,6 +29,21 @@ impl Drop for OperationReadGuard {
     }
 }
 
+fn register_reader(
+    readers: &mut std::collections::HashMap<Id, u32>,
+    id: &Id,
+    limit: usize,
+) -> Result<()> {
+    if readers.len() >= limit && !readers.contains_key(id) {
+        return Err(Error::pressure("operation-reader-limit"));
+    }
+    let count = readers.entry(id.clone()).or_default();
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| Error::pressure("operation-reader-count"))?;
+    Ok(())
+}
+
 pub fn publish_control_file(path: &std::path::Path, value: &Value) -> Result<super::FileIdentity> {
     let parent = path
         .parent()
@@ -53,9 +68,14 @@ pub fn remove_control_file(path: &std::path::Path, identity: &super::FileIdentit
 
 /// SQL condition for a receipt that still protects preparation or a
 /// reference, which no receipt deletion, including acknowledgement, may remove.
+///
+/// The preparing-object check looks objects up through `objects_operation`:
+/// `state!='removed'` matches that partial index, and the unary `+` drops the
+/// TEXT affinity of `operations.id`, which would otherwise stop SQLite from
+/// searching the affinity-less expression index.
 pub(super) fn referenced_operation() -> String {
     format!(
-        "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state='preparing' AND json_extract(objects.record,'$.operation')=operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
+        "(EXISTS(SELECT 1 FROM reservations WHERE operation_id=operations.id) OR EXISTS(SELECT 1 FROM objects WHERE objects.state!='removed' AND objects.state='preparing' AND json_extract(objects.record,'$.operation')=+operations.id) OR EXISTS(SELECT 1 FROM refs WHERE source_kind IN ({}) AND source_id=operations.id))",
         super::OPERATION_REFERENCE_KINDS
     )
 }
@@ -86,29 +106,57 @@ pub enum MetadataMutation {
 
 impl Namespace {
     pub fn hold_operation(&self, id: &Id) -> Result<OperationReadGuard> {
-        // The bound matches the catalog's, so every admitted receipt can be
-        // held. Other work holds at most `max_receipts` of them, which leaves
-        // the collection reserve to scheduled passes.
-        let limit = (u64::from(self.policy()?.policy.work.max_receipts)
-            + super::catalog::COLLECTION_RESERVE) as usize;
-        let mut readers = self
-            .operation_readers
-            .lock()
-            .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
-        if readers.len() >= limit && !readers.contains_key(id) {
-            return Err(Error::pressure("operation-reader-limit"));
+        let limit = self.reader_limit()?;
+        {
+            let mut readers = self
+                .operation_readers
+                .lock()
+                .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
+            register_reader(&mut readers, id, limit)?;
         }
-        let count = readers.entry(id.clone()).or_default();
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| Error::pressure("operation-reader-count"))?;
-        drop(readers);
         let guard = OperationReadGuard {
             readers: std::sync::Arc::clone(&self.operation_readers),
             id: id.clone(),
         };
         self.operation(id)?;
         Ok(guard)
+    }
+
+    /// Accepts like `accept_system_operation` and holds the receipt before
+    /// releasing the reader registry. Every receipt deletion holds that
+    /// registry, so a replayed finished receipt cannot be retired between the
+    /// replay lookup and the hold, as it could before a later `hold_operation`.
+    pub fn accept_held_system_operation(
+        &self,
+        token: Token,
+        kind: &str,
+        request: Value,
+    ) -> Result<(OperationRecord, OperationReadGuard)> {
+        let limit = self.reader_limit()?;
+        let operation = {
+            let mut readers = self
+                .operation_readers
+                .lock()
+                .map_err(|_| Error::corrupt("operation reader registry poisoned"))?;
+            let operation = self.accept_system_operation(token, kind, request)?;
+            register_reader(&mut readers, &operation.id, limit)?;
+            operation
+        };
+        let guard = OperationReadGuard {
+            readers: std::sync::Arc::clone(&self.operation_readers),
+            id: operation.id.clone(),
+        };
+        Ok((operation, guard))
+    }
+
+    /// The bound matches the catalog's, so every admitted receipt can be
+    /// held. Other work holds at most `max_receipts` of them, which leaves the
+    /// collection reserve to scheduled passes.
+    fn reader_limit(&self) -> Result<usize> {
+        Ok(
+            (u64::from(self.policy()?.policy.work.max_receipts)
+                + super::catalog::COLLECTION_RESERVE) as usize,
+        )
     }
 
     pub fn authoritative_view(&self, id: &Id) -> Result<super::ViewRecord> {

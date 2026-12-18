@@ -712,6 +712,17 @@ impl Namespace {
                 |row| row.get(0),
             )?;
             let mut operation: super::OperationRecord = serde_json::from_str(&record)?;
+            // The first terminal outcome wins: recovery may have resolved a
+            // cancelled or expired receipt while its worker was finishing.
+            // An error may still follow a completed receipt's result, which
+            // reports a failure after the commit.
+            if matches!(
+                operation.state,
+                OperationState::Failed | OperationState::Cancelled
+            ) || (result.is_ok() && operation.state == OperationState::Completed)
+            {
+                return Ok(());
+            }
             match result {
                 Ok(result) => {
                     operation.state = OperationState::Completed;

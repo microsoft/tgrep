@@ -295,8 +295,18 @@ impl Namespace {
                 "predecessor repository/profile/format differs",
             ));
         }
-        if let Some(id) = self.find_generation(&key)? {
-            let generation = self.open_generation_controlled(&id, Some(permit))?;
+        // Collection may retire the published generation between the lookup
+        // and the pin. A retired object never returns to published, so look
+        // again and build once none remains; the permit bounds the retries.
+        while let Some(id) = self.find_generation(&key)? {
+            let generation = match self.open_generation_controlled(&id, Some(permit)) {
+                Ok(generation) => generation,
+                Err(error) if error.category == ErrorCategory::CacheEvicted => {
+                    permit.check()?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             return Ok(Materialization {
                 descriptor: GenerationDescriptor {
                     namespace: self.header().namespace.clone(),

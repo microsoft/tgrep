@@ -1159,63 +1159,74 @@ impl Namespace {
     }
 
     /// Phase-3 receipt recovery for one operation row. Returns whether the
-    /// receipt was resolved.
+    /// receipt was resolved. The caller's snapshot only filters candidates:
+    /// the receipt and its reservations are read again in the write
+    /// transaction, so work that reserved or recorded its own outcome since
+    /// the snapshot keeps it.
     fn resolve_stale_operation(
         &self,
         id: &str,
         encoded: &str,
         policy: &super::policy::Policy,
     ) -> Result<bool> {
-        let mut operation: OperationRecord = serde_json::from_str(encoded)?;
-        if !self.operation_resolvable(&operation, policy)? {
+        let snapshot: OperationRecord = serde_json::from_str(encoded)?;
+        if !self.operation_resolvable(&snapshot, policy)? {
             return Ok(false);
         }
-        let expired = self.operation_expired(&operation, policy)?;
-        let reserved: bool = self.read(|connection| {
-            Ok(connection.query_row(
+        self.transaction(|transaction| {
+            let Some(encoded) = transaction
+                .query_row("SELECT record FROM operations WHERE id=?1", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            let mut operation: OperationRecord = serde_json::from_str(&encoded)?;
+            let reserved: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM reservations WHERE operation_id=?1)",
                 [id],
                 |row| row.get(0),
-            )?)
-        })?;
-        if reserved {
-            return Ok(false);
-        }
-        operation.state = if operation.committed_state == CommitState::Committed {
-            OperationState::Completed
-        } else {
-            OperationState::Cancelled
-        };
-        operation.cancelled = operation.committed_state != CommitState::Committed;
-        if operation.result.is_none() {
-            if operation.kind == "collection" && operation.committed_state == CommitState::Committed
-            {
-                let progress: super::CollectionProgress =
-                    serde_json::from_value(operation.progress.clone())?;
-                operation.result = Some(serde_json::to_value(progress)?);
+            )?;
+            if reserved || !self.operation_resolvable(&operation, policy)? {
+                return Ok(false);
+            }
+            let expired = self.operation_expired(&operation, policy)?;
+            operation.state = if operation.committed_state == CommitState::Committed {
+                OperationState::Completed
             } else {
-                let error = if expired {
-                    Error::new(
-                        ErrorCategory::Deadline,
-                        "operation-deadline",
-                        "unstarted work exhausted its accepted lifetime",
-                    )
+                OperationState::Cancelled
+            };
+            operation.cancelled = operation.committed_state != CommitState::Committed;
+            if operation.result.is_none() {
+                if operation.kind == "collection"
+                    && operation.committed_state == CommitState::Committed
+                {
+                    let progress: super::CollectionProgress =
+                        serde_json::from_value(operation.progress.clone())?;
+                    operation.result = Some(serde_json::to_value(progress)?);
                 } else {
-                    Error::new(
-                        ErrorCategory::RecoveryRequired,
-                        "interrupted-operation",
-                        "the operation ended before a complete receipt; recover the authoritative view or resume with a new token",
-                    )
-                }
-                .committed(operation.committed_state)
-                .operation(operation.id.to_string());
-                operation.error = Some(serde_json::to_value(error)?);
-                if operation.committed_state != CommitState::NotCommitted {
-                    operation.state = OperationState::Failed;
+                    let error = if expired {
+                        Error::new(
+                            ErrorCategory::Deadline,
+                            "operation-deadline",
+                            "unstarted work exhausted its accepted lifetime",
+                        )
+                    } else {
+                        Error::new(
+                            ErrorCategory::RecoveryRequired,
+                            "interrupted-operation",
+                            "the operation ended before a complete receipt; recover the authoritative view or resume with a new token",
+                        )
+                    }
+                    .committed(operation.committed_state)
+                    .operation(operation.id.to_string());
+                    operation.error = Some(serde_json::to_value(error)?);
+                    if operation.committed_state != CommitState::NotCommitted {
+                        operation.state = OperationState::Failed;
+                    }
                 }
             }
-        }
-        self.transaction(|transaction| {
             transaction.execute(
                 &format!(
                     "DELETE FROM refs WHERE source_kind IN ({}) AND source_id=?1",
@@ -1223,9 +1234,9 @@ impl Namespace {
                 ),
                 [id],
             )?;
-            Self::save_operation(transaction, &operation)
-        })?;
-        Ok(true)
+            Self::save_operation(transaction, &operation)?;
+            Ok(true)
+        })
     }
 }
 
@@ -1233,6 +1244,73 @@ impl Namespace {
 mod independent_tests {
     use super::super::{OperationToken, Token};
     use super::*;
+
+    #[test]
+    fn recovery_and_a_finishing_worker_keep_the_first_terminal_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let namespace = Namespace::initialize_identity(
+            &"a".repeat(64),
+            temp.path(),
+            super::super::policy::fixture_policy(),
+        )
+        .unwrap();
+        namespace.activate().unwrap();
+        let policy = namespace.policy().unwrap().policy;
+        let cancelled = |token: &str| {
+            let operation = namespace
+                .accept_system_operation(
+                    Token::parse(token).unwrap(),
+                    "attach",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            namespace.cancel_operation(&operation.id).unwrap();
+            let snapshot: String = namespace
+                .read(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT record FROM operations WHERE id=?1",
+                        [operation.id.as_str()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            (operation.id, snapshot)
+        };
+
+        // Recovery scanned the receipt before its worker recorded a result.
+        let (finished, snapshot) = cancelled("finished");
+        namespace
+            .record_operation_result(&finished, Ok(serde_json::json!({"done": true})), true)
+            .unwrap();
+        assert!(
+            !namespace
+                .resolve_stale_operation(finished.as_str(), &snapshot, &policy)
+                .unwrap()
+        );
+        let receipt = namespace.operation(&finished).unwrap();
+        assert_eq!(receipt.state, OperationState::Completed);
+        assert_eq!(receipt.result, Some(serde_json::json!({"done": true})));
+        assert!(receipt.error.is_none(), "{:?}", receipt.error);
+
+        // The worker finished after recovery resolved the receipt.
+        let (interrupted, snapshot) = cancelled("interrupted");
+        assert!(
+            namespace
+                .resolve_stale_operation(interrupted.as_str(), &snapshot, &policy)
+                .unwrap()
+        );
+        namespace
+            .record_operation_result(&interrupted, Ok(serde_json::json!({"done": true})), true)
+            .unwrap();
+        let receipt = namespace.operation(&interrupted).unwrap();
+        assert_eq!(receipt.state, OperationState::Cancelled);
+        assert_eq!(receipt.committed_state, CommitState::NotCommitted);
+        assert!(receipt.result.is_none(), "{:?}", receipt.result);
+        assert_eq!(
+            receipt.error.as_ref().unwrap()["reason_code"],
+            "interrupted-operation"
+        );
+    }
 
     #[test]
     fn resumed_recovery_resolves_an_ended_instances_pending_receipt_and_its_reservation() {

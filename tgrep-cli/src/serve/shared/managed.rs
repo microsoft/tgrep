@@ -1630,8 +1630,7 @@ impl State {
             }
             "attach" => {
                 let input: LegacyAttachRequest = decode(request.params.clone())?;
-                let operation = self.views.accept_legacy_attach(input.clone())?;
-                let _receipt = self.namespace.hold_operation(&operation.id)?;
+                let (operation, _receipt) = self.views.accept_legacy_attach(input.clone())?;
                 self.enqueue(&operation)?;
                 self.wait_legacy_operation(&operation)?;
                 let lease = self.views.legacy_lease(&input.lease)?;

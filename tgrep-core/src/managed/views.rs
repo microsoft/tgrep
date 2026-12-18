@@ -463,7 +463,12 @@ impl ViewManager {
         &self.namespace
     }
 
-    pub fn accept_legacy_attach(&self, request: LegacyAttachRequest) -> Result<OperationRecord> {
+    /// Returns the receipt already held, so a replay of a finished attachment
+    /// cannot lose its receipt to pruning before the caller reads it.
+    pub fn accept_legacy_attach(
+        &self,
+        request: LegacyAttachRequest,
+    ) -> Result<(OperationRecord, super::management::OperationReadGuard)> {
         if self.legacy.is_none() {
             return Err(Error::incompatible(
                 "unmanaged leases cannot attach to managed storage",
@@ -478,7 +483,7 @@ impl ViewManager {
             "legacy-{}",
             blake3::hash(request.lease.as_str().as_bytes()).to_hex()
         ))?;
-        self.namespace.accept_system_operation(
+        self.namespace.accept_held_system_operation(
             token,
             "legacy-attach",
             serde_json::to_value(request)?,

@@ -37,6 +37,7 @@ impl HashTableAllocation {
         hash_table_bytes::<T>(self.capacity)
     }
 
+    #[track_caller]
     fn reserve<T>(
         &mut self,
         length: usize,
@@ -80,6 +81,7 @@ impl HashTableAllocation {
         )
     }
 
+    #[track_caller]
     pub(crate) fn reserve_map<K: Eq + Hash, V, S: BuildHasher>(
         &mut self,
         map: &mut HashMap<K, V, S>,
@@ -92,6 +94,7 @@ impl HashTableAllocation {
         })
     }
 
+    #[track_caller]
     pub(crate) fn reserve_set<T: Eq + Hash, S: BuildHasher>(
         &mut self,
         set: &mut HashSet<T, S>,
@@ -107,6 +110,7 @@ impl HashTableAllocation {
 
 /// Reserve an insert-only table. Mutable retained tables need a persistent
 /// `HashTableAllocation` so deletions cannot discard their backing charge.
+#[track_caller]
 pub(crate) fn reserve_map<K: Eq + Hash, V, S: BuildHasher>(
     map: &mut HashMap<K, V, S>,
     additional: usize,

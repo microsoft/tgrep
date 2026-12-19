@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 use super::catalog::{sql_integer, text, unsigned};
-use super::work::{ExhaustedStaging, ViewInputs, ViewStaging};
+use super::work::{
+    ExhaustedPrivate, ExhaustedStaging, PARK_AFTER_FAILURES, PrivateExhaustion, ViewInputs,
+    ViewStaging,
+};
 use super::{
     CheckpointBinding, CommitState, CurrentPin, Error, ErrorCategory, FileIdentity, Id, Namespace,
     NativePath, OperationRecord, OperationState, OperationToken, ReferenceKind, Result, RootAnchor,
@@ -82,8 +85,10 @@ pub struct ReconcileRequest {
     pub view: Id,
     pub expected_version: u64,
     pub allocation_version: u64,
-    /// Fully verify a ready view while it keeps serving. Omitted when false so
-    /// ordinary journals are unchanged and older services reject verification.
+    /// Fully verify a ready view while it keeps serving; a view with nothing
+    /// ready to verify instead rereads every file in its ordinary pass. Omitted
+    /// when false so ordinary journals are unchanged and older services reject
+    /// verification.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify: bool,
     /// Verify trusted metadata instead of rereading unchanged file contents.
@@ -98,6 +103,9 @@ enum CurrentVerification {
     Superseded {
         changed: bool,
     },
+    /// Nothing was ready to verify in place, so nothing was verified.
+    Unverified,
+    /// The verification read files but changed inputs left it incomplete.
     Ordinary,
 }
 
@@ -213,6 +221,7 @@ pub struct ViewSlot {
     namespace: Arc<Namespace>,
     epoch: AtomicU64,
     exhausted_staging: Arc<ExhaustedStaging>,
+    exhausted_private: ExhaustedPrivate,
     state: Mutex<SlotState>,
     serial: Mutex<()>,
 }
@@ -244,6 +253,8 @@ pub struct ViewStatus {
     pub overlay: Option<OverlayCost>,
     pub last_reconcile: Option<ReconcileStats>,
     pub error: Option<Value>,
+    /// Repeated private-memory failures on the view's current inputs.
+    pub private_exhaustion: Option<PrivateExhaustion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -391,6 +402,26 @@ fn lease_count(connection: &rusqlite::Connection, view: Option<&Id>) -> Result<u
         [view.map(Id::as_str)],
         |row| unsigned(row, 0),
     )?)
+}
+
+/// A view's private-memory failures on its current inputs: their count, the
+/// largest grant they ran with and the last failure's detail.
+type PrivateFailures = (u32, u64, String);
+
+fn private_exhaustion(
+    (failures, granted, detail): PrivateFailures,
+    ready: bool,
+    available: u64,
+) -> PrivateExhaustion {
+    PrivateExhaustion {
+        failures,
+        granted_private_bytes: granted,
+        available_private_bytes: available,
+        // Parking only holds back the retries of a stale view; a ready view's
+        // verification keeps running on its usual cadence.
+        parked: !ready && failures >= PARK_AFTER_FAILURES && available <= granted,
+        detail,
+    }
 }
 
 fn active_owner(transaction: &Transaction<'_>, id: &Id, instance: &Id) -> Result<()> {
@@ -678,6 +709,7 @@ impl ViewManager {
             namespace: Arc::clone(&self.namespace),
             epoch: AtomicU64::new(record.input_epoch),
             exhausted_staging: Arc::default(),
+            exhausted_private: ExhaustedPrivate::default(),
             serial: Mutex::new(()),
             state: Mutex::new(SlotState {
                 current: None,
@@ -1158,7 +1190,7 @@ impl ViewManager {
         let materialization_us = super::work::micros(materialization.elapsed());
         slot.install_preparing(Arc::clone(&view))?;
         let (checkpoint, mut reconcile, input) =
-            self.prepare_checkpoint(&slot, &view, &record, &permit, first_attachment)?;
+            self.prepare_checkpoint(&slot, &view, &record, &permit, first_attachment, false)?;
         reconcile.timings.base_materialization_us = materialization_us;
         self.publish(
             &slot,
@@ -1435,7 +1467,7 @@ impl ViewManager {
         record.current = Some(pin);
         slot.install_preparing(Arc::clone(&replacement))?;
         let (checkpoint, reconcile, input) =
-            self.prepare_checkpoint(&slot, &replacement, &record, &permit, false)?;
+            self.prepare_checkpoint(&slot, &replacement, &record, &permit, false, false)?;
         self.check_migratable(&request.view, &request.owner, request.expected_version)?;
         if operation.kind == "adaptive" {
             let decision: super::AdaptiveDecision =
@@ -1515,7 +1547,7 @@ impl ViewManager {
             .serial
             .try_lock()
             .map_err(|_| Error::busy("view-work-active"))?;
-        let mut record = self.recover(view)?;
+        let record = self.recover(view)?;
         if record.version != expected_version {
             return Err(Error::stale_version(record.version));
         }
@@ -1527,20 +1559,49 @@ impl ViewManager {
             &record.intent()?.commit,
         )?;
         let _work = slot.begin_work(operation)?;
-        let superseded = if operation.kind == "reconcile" && verify {
-            match self.verify_current(&slot, operation, &record, &permit, metadata_only)? {
+        let refreshed =
+            self.refresh_reserved(&slot, operation, record, &permit, verify, metadata_only);
+        // Remember private-memory failures on unchanged inputs, so automatic
+        // reconciliation can wait for more memory instead of repeating them.
+        if let Err(error) = &refreshed
+            && error.reason_code == "reserved-private-memory-exhausted"
+            && let Some(inputs) = permit.view_inputs()
+        {
+            slot.exhausted_private
+                .record(inputs, permit.private_limit(), &error.detail);
+        }
+        refreshed
+    }
+
+    fn refresh_reserved(
+        &self,
+        slot: &ViewSlot,
+        operation: &OperationRecord,
+        mut record: ViewRecord,
+        permit: &Arc<WorkPermit>,
+        verify: bool,
+        metadata_only: bool,
+    ) -> Result<()> {
+        let (superseded, reread) = if operation.kind == "reconcile" && verify {
+            match self.verify_current(slot, operation, &record, permit, metadata_only)? {
                 CurrentVerification::Handled => return Ok(()),
-                CurrentVerification::Superseded { changed } => Some(changed),
-                CurrentVerification::Ordinary => None,
+                CurrentVerification::Superseded { changed } => (Some(changed), false),
+                // A content verification of a view with nothing ready to verify,
+                // such as the repair of a parked view, rereads every file in its
+                // ordinary pass: a pass guided by hints trusts the metadata of
+                // other files and would publish an edit the watcher missed whose
+                // metadata still matches. Rereading leaves the inputs unchanged.
+                CurrentVerification::Unverified => (None, !metadata_only),
+                CurrentVerification::Ordinary => (None, false),
             }
         } else {
-            None
+            (None, operation.kind == "refresh")
         };
         // A superseded verification is never coalesced into a completion
         // that could be mistaken for a verified view.
         if operation.kind == "reconcile"
             && !verify
-            && self.complete_current_reconciliation(&slot, operation, &record, &permit, None)?
+            && self.complete_current_reconciliation(slot, operation, &record, permit, None)?
         {
             return Ok(());
         }
@@ -1556,8 +1617,7 @@ impl ViewManager {
             }
             _ => {
                 let expected_pin = record.current.clone();
-                let (restored, view, stats) =
-                    self.materialize_view(record, slot.root(), &permit)?;
+                let (restored, view, stats) = self.materialize_view(record, slot.root(), permit)?;
                 if expected_pin.is_some() && restored.current != expected_pin {
                     return Err(Error::new(
                         ErrorCategory::RecoveryRequired,
@@ -1571,7 +1631,7 @@ impl ViewManager {
             }
         };
         let (checkpoint, reconcile, input) =
-            self.prepare_checkpoint(&slot, &view, &record, &permit, false)?;
+            self.prepare_checkpoint(slot, &view, &record, permit, false, reread)?;
         if let Some(changed) = superseded {
             result["verification"] = json!("superseded");
             if changed {
@@ -1579,7 +1639,7 @@ impl ViewManager {
             }
         }
         self.publish(
-            &slot, operation, record, view, checkpoint, reconcile, input, result, &permit, false,
+            slot, operation, record, view, checkpoint, reconcile, input, result, permit, false,
         )
     }
 
@@ -1606,7 +1666,7 @@ impl ViewManager {
                 return Err(Error::busy("view-closing"));
             }
             let Some(current) = &state.current else {
-                return Ok(CurrentVerification::Ordinary);
+                return Ok(CurrentVerification::Unverified);
             };
             let status = current.view.status()?;
             let input = slot.epoch.load(Ordering::Acquire);
@@ -1615,7 +1675,7 @@ impl ViewManager {
                 || !status.ready
                 || status.published_epoch != record.reconciled_epoch
             {
-                return Ok(CurrentVerification::Ordinary);
+                return Ok(CurrentVerification::Unverified);
             }
             (Arc::clone(&current.view), input)
         };
@@ -1625,8 +1685,8 @@ impl ViewManager {
             view.verify_controlled(permit)
         };
         match verified {
-            Ok(Verification::Ineligible)
-            | Err(crate::worktrees::WorktreeError::ChangedDuringReconcile) => {
+            Ok(Verification::Ineligible) => Ok(CurrentVerification::Unverified),
+            Err(crate::worktrees::WorktreeError::ChangedDuringReconcile) => {
                 Ok(CurrentVerification::Ordinary)
             }
             Ok(Verification::Superseded(_)) => {
@@ -1788,6 +1848,7 @@ impl ViewManager {
         record: &ViewRecord,
         permit: &Arc<WorkPermit>,
         first_attachment: bool,
+        reread: bool,
     ) -> Result<(super::ProtectedCheckpoint, ReconcileStats, u64)> {
         let kind = self.namespace.operation(permit.operation_id())?.kind;
         let attempts = if kind == "adaptive" {
@@ -1815,7 +1876,7 @@ impl ViewManager {
             let input = slot.epoch.load(Ordering::Acquire);
             let mut stats = match provisional.take() {
                 Some(stats) => stats,
-                None => match if kind == "refresh" {
+                None => match if reread {
                     view.reread_controlled(permit)
                 } else {
                     view.refresh_controlled(permit)
@@ -1962,6 +2023,7 @@ impl ViewManager {
             return Err(error);
         }
         slot.exhausted_staging.clear();
+        slot.exhausted_private.clear();
         // Invalidation advances the common clock before taking this publication gate.
         // Eventual views already hold those invalidations as queued hints.
         if !view.stale_reads() && slot.epoch.load(Ordering::Acquire) != input {
@@ -1984,26 +2046,73 @@ impl ViewManager {
     }
 
     pub fn status(&self, id: &Id) -> Result<ViewStatus> {
+        let (mut status, failures) = self.status_inner(id)?;
+        status.private_exhaustion = match failures {
+            Some(failures) => Some(private_exhaustion(
+                failures,
+                status.ready,
+                self.namespace.view_private_grant()?,
+            )),
+            None => None,
+        };
+        Ok(status)
+    }
+
+    /// [`Self::status`] for automatic scheduling, which reads
+    /// `private_exhaustion` only to decide whether to hold back a stale view.
+    /// It is reported only for a view that could be parked: not ready after
+    /// [`PARK_AFTER_FAILURES`] private-memory failures on its current inputs.
+    /// What a refresh admitted now would reserve is the same for every view, so
+    /// `grant` keeps it for one scheduler pass over a page of views.
+    pub fn scheduling_status(&self, id: &Id, grant: &mut Option<u64>) -> Result<ViewStatus> {
+        let (mut status, failures) = self.status_inner(id)?;
+        if let Some(failures) = failures
+            && !status.ready
+            && failures.0 >= PARK_AFTER_FAILURES
+        {
+            let available = match *grant {
+                Some(available) => available,
+                None => *grant.insert(self.namespace.view_private_grant()?),
+            };
+            status.private_exhaustion = Some(private_exhaustion(failures, false, available));
+        }
+        Ok(status)
+    }
+
+    /// The view's status without `private_exhaustion`, and the private-memory
+    /// failures on its current inputs that it would report. The namespace's
+    /// grant is read after the view's lock is released.
+    fn status_inner(&self, id: &Id) -> Result<(ViewStatus, Option<PrivateFailures>)> {
         let authoritative = self.recover(id)?;
         let leases = self
             .namespace
             .read(|connection| lease_count(connection, Some(id)))?;
         let Some(slot) = self.optional_slot(id)? else {
-            return Ok(ViewStatus {
-                input_epoch: authoritative.input_epoch,
-                closing: !authoritative.active,
-                authoritative,
-                leases,
-                ready: false,
-                serving: false,
-                queries: 0,
-                old_snapshots: 0,
-                work: None,
-                overlay: None,
-                last_reconcile: None,
-                error: None,
-            });
+            return Ok((
+                ViewStatus {
+                    input_epoch: authoritative.input_epoch,
+                    closing: !authoritative.active,
+                    authoritative,
+                    leases,
+                    ready: false,
+                    serving: false,
+                    queries: 0,
+                    old_snapshots: 0,
+                    work: None,
+                    overlay: None,
+                    last_reconcile: None,
+                    error: None,
+                    private_exhaustion: None,
+                },
+                None,
+            ));
         };
+        let failures = authoritative.intent().ok().and_then(|intent| {
+            slot.exhausted_private.matching(&ViewInputs {
+                commit: intent.commit,
+                epoch: slot.epoch.load(Ordering::Acquire),
+            })
+        });
         let state = slot
             .state
             .lock()
@@ -2024,7 +2133,7 @@ impl ViewManager {
         } else {
             (false, false)
         };
-        Ok(ViewStatus {
+        let status = ViewStatus {
             authoritative,
             ready,
             serving,
@@ -2045,7 +2154,9 @@ impl ViewManager {
                 .transpose()?,
             last_reconcile: state.last_stats.clone(),
             error: state.error.clone(),
-        })
+            private_exhaustion: None,
+        };
+        Ok((status, failures))
     }
 
     pub fn detach(&self, owner: &Id, token: &Token, view: &Id) -> Result<DetachResult> {

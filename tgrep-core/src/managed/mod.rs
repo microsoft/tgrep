@@ -80,7 +80,9 @@ pub use views::{
     OriginalAttachment, PinIntent, PublishedView, ReconcileRequest, RefreshRequest, ViewManager,
     ViewQuery, ViewRecord, ViewSlot, ViewStatus, ViewVersion,
 };
-pub use work::{Allocation, ReservationRecord, WorkPermit, WorkRequest, WorkUsage};
+pub use work::{
+    Allocation, PrivateExhaustion, ReservationRecord, WorkPermit, WorkRequest, WorkUsage,
+};
 
 use serde::{Deserialize, Deserializer, Serialize};
 

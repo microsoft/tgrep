@@ -103,6 +103,73 @@ pub(crate) struct ViewStaging {
     pub(crate) inputs: ViewInputs,
 }
 
+/// Consecutive private-memory failures on unchanged inputs after which a
+/// view's automatic reconciliation waits for more memory or new inputs.
+pub(crate) const PARK_AFTER_FAILURES: u32 = 3;
+
+/// Why a view's last refreshes ran out of their reserved private memory.
+#[derive(Clone, Debug, Serialize)]
+pub struct PrivateExhaustion {
+    /// Consecutive failures on the view's current inputs.
+    pub failures: u32,
+    /// The largest private reservation those failures ran with.
+    pub granted_private_bytes: u64,
+    /// What a refresh admitted now would reserve.
+    pub available_private_bytes: u64,
+    /// Whether automatic reconciliation should wait: enough failures and no
+    /// more memory than they already had. Never true for a ready view, whose
+    /// verification keeps running while it serves.
+    pub parked: bool,
+    /// The last failure's detail.
+    pub detail: String,
+}
+
+struct PrivateEvidence {
+    inputs: ViewInputs,
+    failures: u32,
+    granted: u64,
+    detail: String,
+}
+
+/// A view's private-memory failures for one set of its inputs. Like
+/// [`ExhaustedStaging`], it is kept with the view and forgotten when the
+/// inputs change or the view publishes.
+#[derive(Default)]
+pub(crate) struct ExhaustedPrivate(Mutex<Option<PrivateEvidence>>);
+
+impl ExhaustedPrivate {
+    pub(crate) fn record(&self, inputs: &ViewInputs, granted: u64, detail: &str) {
+        let mut evidence = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (failures, granted) = match &*evidence {
+            Some(previous) if previous.inputs == *inputs => (
+                previous.failures.saturating_add(1),
+                granted.max(previous.granted),
+            ),
+            _ => (1, granted),
+        };
+        *evidence = Some(PrivateEvidence {
+            inputs: inputs.clone(),
+            failures,
+            granted,
+            detail: detail.into(),
+        });
+    }
+
+    /// The failure count, largest grant and last detail for these inputs.
+    pub(crate) fn matching(&self, inputs: &ViewInputs) -> Option<(u32, u64, String)> {
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(evidence) if evidence.inputs == *inputs => {
+                Some((evidence.failures, evidence.granted, evidence.detail.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReservationRecord {
@@ -363,11 +430,34 @@ impl Namespace {
                 slots: 1,
                 staging_bytes: (policy.work.staging_bytes / u64::from(policy.work.workers))
                     .min(allocation.staging_bytes),
-                private_bytes: (policy.work.private_work_bytes / u64::from(policy.work.workers))
-                    .min(allocation.private_work_bytes),
+                private_bytes: view_private_request(policy, &allocation),
             },
             Some((versioned, staging)),
         )
+    }
+
+    /// The private bytes a view's work admitted now would reserve, or zero
+    /// when retained memory and other reservations leave less than the
+    /// minimum a view's work needs, which admission would refuse.
+    pub(crate) fn view_private_grant(&self) -> Result<u64> {
+        let policy = self.policy()?.policy;
+        let allocation = self.allocation()?;
+        let limit = policy
+            .work
+            .private_work_bytes
+            .min(allocation.private_work_bytes);
+        let mut memory = self.memory.lock()?;
+        let room = match self.read(|connection| memory.unreserved_capacity(connection, limit)) {
+            Ok(room) => room,
+            Err(error) if error.category == ErrorCategory::ResourcePressure => 0,
+            Err(error) => return Err(error),
+        };
+        let grant = view_private_request(&policy, &allocation).min(room);
+        Ok(if grant < policy.work.minimum_private_bytes()? {
+            0
+        } else {
+            grant
+        })
     }
 
     fn reserve_inner(
@@ -906,6 +996,29 @@ pub(crate) fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
+/// A view's share of the policy's private work memory, within the allocation.
+fn view_private_request(policy: &super::Policy, allocation: &Allocation) -> u64 {
+    (policy.work.private_work_bytes / u64::from(policy.work.workers))
+        .min(allocation.private_work_bytes)
+}
+
+fn private_exhausted(
+    requested: u64,
+    used: u64,
+    limit: u64,
+    caller: &std::panic::Location<'_>,
+) -> Error {
+    Error::new(
+        ErrorCategory::ResourcePressure,
+        "reserved-private-memory-exhausted",
+        format!(
+            "requested {requested} bytes at {}:{} with {used} of {limit} reserved private bytes in use",
+            caller.file(),
+            caller.line()
+        ),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogMetrics {
     calls: AtomicU64,
@@ -1179,6 +1292,10 @@ impl WorkPermit {
     pub fn private_limit(&self) -> u64 {
         self.record.request.private_bytes
     }
+    /// The view inputs this permit stages from, when it is a view's work.
+    pub(crate) fn view_inputs(&self) -> Option<&ViewInputs> {
+        self.view_staging.as_ref().map(|staging| &staging.inputs)
+    }
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written.load(Ordering::Relaxed)
     }
@@ -1341,20 +1458,23 @@ impl WorkPermit {
         result
     }
 
+    #[track_caller]
     pub(crate) fn memory(self: &Arc<Self>, bytes: u64) -> Result<MemoryCharge> {
         self.check()?;
         self.try_memory(bytes)
     }
 
+    #[track_caller]
     fn try_memory(self: &Arc<Self>, bytes: u64) -> Result<MemoryCharge> {
+        let caller = std::panic::Location::caller();
+        let limit = self.private_limit();
         #[allow(deprecated, reason = "Rust 1.88 compatibility")]
         let before = self
             .private_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= self.private_limit())
+                used.checked_add(bytes).filter(|total| *total <= limit)
             })
-            .map_err(|_| Error::pressure("reserved-private-memory-exhausted"))?;
+            .map_err(|used| private_exhausted(bytes, used, limit, caller))?;
         self.peak_private_bytes
             .fetch_max(before + bytes, Ordering::Relaxed);
         Ok(MemoryCharge {
@@ -1476,6 +1596,7 @@ impl MemoryCharge {
         Ok(())
     }
 
+    #[track_caller]
     pub(crate) fn resize(&mut self, bytes: u64) -> Result<()> {
         if bytes > self.bytes {
             self.grow(bytes - self.bytes)?;
@@ -1498,21 +1619,23 @@ impl MemoryCharge {
         Ok(retained)
     }
 
+    #[track_caller]
     pub(crate) fn grow(&mut self, bytes: u64) -> Result<()> {
+        let caller = std::panic::Location::caller();
         self.permit.check()?;
         let total = self
             .bytes
             .checked_add(bytes)
             .ok_or_else(|| Error::pressure("private-memory-account-overflow"))?;
+        let limit = self.permit.private_limit();
         #[allow(deprecated, reason = "Rust 1.88 compatibility")]
         let before = self
             .permit
             .private_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= self.permit.private_limit())
+                used.checked_add(bytes).filter(|total| *total <= limit)
             })
-            .map_err(|_| Error::pressure("reserved-private-memory-exhausted"))?;
+            .map_err(|used| private_exhausted(bytes, used, limit, caller))?;
         self.permit
             .peak_private_bytes
             .fetch_max(before + bytes, Ordering::Relaxed);
@@ -2111,6 +2234,51 @@ pub(crate) mod tests {
         refused_for_storage(view("still-same", view_staging(&exhausted, "commit", 1)));
         exhausted.clear();
         view("published", view_staging(&exhausted, "commit", 1)).unwrap();
+    }
+
+    #[test]
+    fn private_exhaustion_counts_failures_only_on_unchanged_inputs() {
+        let inputs = |commit: &str, epoch| ViewInputs {
+            commit: commit.into(),
+            epoch,
+        };
+        let exhausted = ExhaustedPrivate::default();
+        exhausted.record(&inputs("commit", 1), 8, "first");
+        exhausted.record(&inputs("commit", 1), 4, "second");
+        assert_eq!(
+            exhausted.matching(&inputs("commit", 1)),
+            Some((2, 8, "second".into()))
+        );
+        assert_eq!(exhausted.matching(&inputs("commit", 2)), None);
+        assert_eq!(exhausted.matching(&inputs("other", 1)), None);
+        exhausted.record(&inputs("commit", 2), 4, "changed epoch");
+        assert_eq!(
+            exhausted.matching(&inputs("commit", 2)),
+            Some((1, 4, "changed epoch".into()))
+        );
+        assert_eq!(exhausted.matching(&inputs("commit", 1)), None);
+        exhausted.clear();
+        assert_eq!(exhausted.matching(&inputs("commit", 2)), None);
+    }
+
+    #[test]
+    fn private_exhaustion_names_the_request_and_its_caller() {
+        let (_temp, _namespace, permit) = fixture();
+        let limit = permit.private_limit();
+        let _held = permit.memory(limit - 1).unwrap();
+        let line = line!() + 1;
+        let Err(error) = permit.memory(2) else {
+            panic!("a request past the limit must fail");
+        };
+        assert_eq!(error.reason_code, "reserved-private-memory-exhausted");
+        assert_eq!(
+            error.detail,
+            format!(
+                "requested 2 bytes at {}:{line} with {} of {limit} reserved private bytes in use",
+                file!(),
+                limit - 1
+            )
+        );
     }
 
     #[test]

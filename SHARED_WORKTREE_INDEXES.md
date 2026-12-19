@@ -1544,6 +1544,10 @@ verified reads when the walk reports the same trusted identity, size and mtime.
 Those paths need neither a content open nor verification parent batches.
 Changed, explicitly hinted or unverified paths are read, decoded and hashed.
 Content checks read every admitted file, including same-stat rewrites.
+A content check of a view that is not ready has no publication to verify, so
+it repairs the view with a pass that rereads every admitted file instead of
+one guided by pending hints; an edit the watcher missed whose size and mtime
+still match is therefore read too.
 Queries keep using that snapshot throughout. If nothing differs, the operation
 completes with `{"verified":true,"changed":false}` and publishes nothing.
 The first detected difference marks the view stale, which closes `ready`
@@ -1575,6 +1579,37 @@ integrated lossless checkout change journal; timestamps, Windows `ChangeTime`,
 clean Git status and a drained watcher queue do not prove absence of unreported
 writes (including active/mapped writers). An unavailable/inactive journal is not
 an empty journal and does not justify skipping initial content verification.
+
+A reconciliation that needs more private work memory than its reservation
+fails with `resource-pressure` / `reserved-private-memory-exhausted`; the detail
+names the bytes requested, the source location that requested them and the
+reservation in use. The view remembers, for its current commit and input
+epoch, how many consecutive passes failed this way, the largest reservation
+they ran with and the last detail. `views.status` and ordinary `status` report
+this as `private_exhaustion` (`failures`, `granted_private_bytes`,
+`available_private_bytes`, `parked`, `detail`), and `null` otherwise.
+`available_private_bytes` is what a pass admitted now would reserve, or 0 when
+the free private memory is below the minimum a view's work needs. Status
+computes it when asked; the scheduler computes it at most once per page of
+views (`work.page_objects`) and only for a view that could be parked. After
+three such failures, while a pass admitted now would reserve no more than
+they had, a view that is not ready is `parked`: automatic reconciliation stops
+retrying it, because an identical pass would fail identically, and it keeps
+serving its previous publication. New inputs (an event, a rescan or a new
+commit) start the count over, and a larger policy or allocation, or private
+memory that other work releases, ends the parking at the next scheduler tick;
+retries then resume under the ordinary failure backoff, which a parked view has
+usually already waited out. A native watcher can miss the change that would
+end the parking, such as the removal of the files that exhausted memory, so a
+parked native view still retries at content verification's cadence
+(`content_interval_ms`, backed off by each attempt's cost), rereading every
+admitted file as described above; a failed retry
+is recorded in `last_verification` like a failed content verification, and
+its cost paces the next one. Explicit `views.refresh` and periodic polling
+passes still run, and a publication clears the record. A ready view's verification
+can also exhaust its memory; it is never reported `parked`, since its
+verification keeps its usual cadence. The record is not persisted, so a
+restarted daemon retries three times before parking again.
 
 Managed native registration uses recursive roots on Windows
 (`ReadDirectoryChangesW`) and macOS (FSEvents), without enumerating worktree
@@ -1884,10 +1919,12 @@ signature (a lifecycle trigger, a view input epoch from a watcher event or
 refresh, an attached or detached view, or a job finishing) runs the next full
 tick immediately. Other changes, such as a lease release on an otherwise idle
 namespace, may be noticed up to one idle tick later. A collection continuation
-waiting out its retry interval counts as idle, so ticks back off while it
-waits; the continuation still starts on the first 100 ms tick after it falls
-due. This trades a bounded scheduling lag for less catalog I/O competing with
-running reconciliation.
+or a view that is not ready waiting out its retry interval counts as idle, so
+ticks back off while it waits; the work still starts on the first 100 ms tick
+after it falls due. A parked view counts as idle until its inputs or private
+grant change, or, under a native watcher, its content verification falls due.
+This trades a bounded scheduling lag for less catalog I/O
+competing with running reconciliation.
 
 Accepted work waits in one queue of at most `work.queue_items` jobs, in three
 classes. One more entry is reserved for the scheduler's own collection pass,

@@ -1046,6 +1046,22 @@ impl IdlePacer {
     }
 }
 
+/// What one scheduling pass leaves a view needing.
+#[derive(Default)]
+struct ViewSchedule {
+    /// The view has accepted or queued work.
+    active: bool,
+    /// When a stale view's retry interval falls due.
+    wake: Option<Instant>,
+}
+
+impl ViewSchedule {
+    const ACTIVE: Self = Self {
+        active: true,
+        wake: None,
+    };
+}
+
 struct ManagedQuery {
     query: ViewQuery,
     slot: Arc<ViewSlot>,
@@ -1862,7 +1878,7 @@ impl State {
                     .cloned()
                     .ok_or_else(|| Error::invalid("view has no monitor"))?;
                 self.settle_view_work(&input.view, &monitor)?;
-                self.schedule_view_with_elapsed(&slot, |_| {
+                self.schedule_view_with_elapsed(&slot, &mut None, |_| {
                     (
                         Duration::from_secs(30),
                         Duration::from_millis(input.elapsed_ms),
@@ -1909,12 +1925,16 @@ impl State {
                 enum Kind {
                     Rescan,
                     Failure,
+                    /// Creating `path`, relative to the view's root.
+                    Create,
                 }
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Input {
                     view: Id,
                     kind: Kind,
+                    #[serde(default)]
+                    path: Option<PathBuf>,
                 }
                 let input: Input = decode(request.params.clone())?;
                 let slot = self.views.slot(&input.view)?;
@@ -1943,6 +1963,14 @@ impl State {
                     Kind::Failure => Err(notify::Error::generic(
                         "injected native watcher uncertainty",
                     )),
+                    Kind::Create => {
+                        Ok(
+                            notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
+                                .add_path(slot.root().join(input.path.as_deref().ok_or_else(
+                                    || Error::invalid("a create event needs a path"),
+                                )?)),
+                        )
+                    }
                 };
                 watch_event(
                     &slot,
@@ -2378,10 +2406,8 @@ impl State {
         Ok(())
     }
 
-    /// Returns whether the view still needs prompt scheduler attention: it
-    /// accepted work, or it is stale with no reconciliation running.
-    fn schedule_view(&self, slot: &Arc<ViewSlot>) -> Result<bool> {
-        self.schedule_view_with_elapsed(slot, |monitor| {
+    fn schedule_view(&self, slot: &Arc<ViewSlot>, grant: &mut Option<u64>) -> Result<ViewSchedule> {
+        self.schedule_view_with_elapsed(slot, grant, |monitor| {
             (
                 monitor.last_schedule.elapsed(),
                 monitor.last_reconcile.elapsed(),
@@ -2392,17 +2418,21 @@ impl State {
         })
     }
 
+    /// `grant` keeps the private memory a refresh admitted now would reserve
+    /// across one pass over a page of views; reservations change only when
+    /// queued work runs, not when this enqueues it.
     fn schedule_view_with_elapsed(
         &self,
         slot: &Arc<ViewSlot>,
+        grant: &mut Option<u64>,
         elapsed: impl FnOnce(&Monitor) -> (Duration, Duration, Duration, Duration, Duration),
-    ) -> Result<bool> {
-        let status = self.views.status(slot.id())?;
+    ) -> Result<ViewSchedule> {
+        let status = self.views.scheduling_status(slot.id(), grant)?;
         if status.leases == 0 {
-            return Ok(false);
+            return Ok(ViewSchedule::default());
         }
         if status.closing || status.work.is_some() || !status.authoritative.committed {
-            return Ok(false);
+            return Ok(ViewSchedule::default());
         }
         let monitor = self
             .monitors
@@ -2411,7 +2441,7 @@ impl State {
             .get(slot.id())
             .cloned();
         let Some(monitor) = monitor else {
-            return Ok(false);
+            return Ok(ViewSchedule::default());
         };
         let mut monitor = monitor
             .lock()
@@ -2436,7 +2466,7 @@ impl State {
                     self.jobs.promote(id, JobClass::Foreground);
                 }
             }
-            return Ok(true);
+            return Ok(ViewSchedule::ACTIVE);
         }
         let retry = Duration::from_millis(200_u64.saturating_mul(1_u64 << monitor.failures.min(7)));
         let (
@@ -2455,7 +2485,7 @@ impl State {
                 (reread_attempt_elapsed, monitor.reread_cost)
             };
             if attempt_elapsed < verification_delay(self.watches.interval, cost) {
-                return Ok(false);
+                return Ok(ViewSchedule::default());
             }
         }
         let polling = self.watches.polling(&monitor);
@@ -2469,14 +2499,38 @@ impl State {
             reread_attempt_elapsed,
         );
         let periodic = polling && (stat_due || reread_due);
+        let native = !polling && !self.watches.no_watch && monitor.watcher.is_some();
+        // Retrying after repeated private-memory failures on unchanged inputs
+        // fails again until the inputs change or more private memory would be
+        // granted. New inputs end the parking, and every scheduler pass re-reads
+        // the grant, so freed memory or a larger budget also resumes retries
+        // under the ordinary failure backoff.
+        let parked = !status.ready
+            && !periodic
+            && status
+                .private_exhaustion
+                .as_ref()
+                .is_some_and(|exhaustion| exhaustion.parked);
+        // A native watcher can miss the change that would end the parking,
+        // such as removing the files that exhausted memory, so a parked native
+        // view still retries at content verification's low frequency, backed
+        // off by each attempt's cost. As a content verification of a view with
+        // nothing ready to verify, the retry rereads every file instead of
+        // trusting the watcher's hints. Polling's periodic passes already
+        // advance its inputs, and without a watcher nothing is missed.
+        let repair = parked
+            && native
+            && reread_attempt_elapsed
+                >= verification_delay(
+                    self.watches.interval.saturating_mul(REREAD_INTERVALS),
+                    monitor.reread_cost,
+                );
+        if parked && !repair {
+            return Ok(ViewSchedule::default());
+        }
         // Healthy native views are verified while serving; only a detected
         // difference closes readiness.
-        let verify = !periodic
-            && status.ready
-            && !polling
-            && !self.watches.no_watch
-            && monitor.watcher.is_some()
-            && (stat_due || reread_due);
+        let verify = !periodic && status.ready && native && (stat_due || reread_due);
         if (!status.ready || periodic || verify) && schedule_elapsed >= retry {
             monitor.last_schedule = Instant::now();
             drop(monitor);
@@ -2493,12 +2547,15 @@ impl State {
                     view: slot.id().clone(),
                     expected_version: status.authoritative.version,
                     allocation_version: self.namespace.allocation()?.version,
-                    verify,
+                    // A stale view's verification reconciles it instead: a
+                    // content verification rereads every file, and a failed
+                    // repair records its attempt and cost, which pace the next.
+                    verify: verify || repair,
                     metadata_only: (periodic || verify) && !reread_due,
                 },
             )?;
             self.enqueue(&operation)?;
-            return Ok(true);
+            return Ok(ViewSchedule::ACTIVE);
         } else if status.ready
             && schedule_elapsed >= retry
             && matches!(
@@ -2521,10 +2578,15 @@ impl State {
                     },
                 )?;
                 self.enqueue(&operation)?;
-                return Ok(true);
+                return Ok(ViewSchedule::ACTIVE);
             }
         }
-        Ok(!status.ready)
+        // A stale view waiting out its retry interval is quiet until it falls
+        // due, so its backoff also paces the scheduler.
+        Ok(ViewSchedule {
+            active: false,
+            wake: (!status.ready).then(|| Instant::now() + retry.saturating_sub(schedule_elapsed)),
+        })
     }
 
     fn prune_pending(&self, monitor: &mut Monitor) -> Result<()> {
@@ -3159,9 +3221,13 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     }
                     match scheduler.views.slots_page(view_after.as_ref()) {
                         Ok((slots, next)) => {
+                            let mut grant = None;
                             for slot in &slots {
-                                match scheduler.schedule_view(slot) {
-                                    Ok(active) => quiet &= !active,
+                                match scheduler.schedule_view(slot, &mut grant) {
+                                    Ok(schedule) => {
+                                        quiet &= !schedule.active;
+                                        wake = [wake, schedule.wake].into_iter().flatten().min();
+                                    }
                                     Err(error) => failures.record("views", error),
                                 }
                             }
@@ -3275,7 +3341,7 @@ pub(super) fn run(root: &Path, options: Options<'_>, policy: Policy) -> Result<(
                     failures.check("collection", started_collection);
                     if collection.is_some() || !failures.names().is_empty() { quiet = false; }
                     if collection.is_none() && (collection_cursor.is_some() || (enabled && collection_requested)) {
-                        wake = collection_schedule.next_due(retry);
+                        wake = [wake, collection_schedule.next_due(retry)].into_iter().flatten().min();
                     }
                     let phase_failures = failures.names();
                     *scheduler.scheduler_snapshot.lock().map_err(|_| Error::corrupt("scheduler observations poisoned"))? = json!({

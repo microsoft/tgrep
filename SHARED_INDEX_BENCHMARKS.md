@@ -25,6 +25,8 @@ It checks result parity across clean targets, expected backends, and base
 generation reuse. Timed queries that exceed `--query-timeout` are recorded as
 failures; the remaining measurements are still reported.
 
+Follow the [source build requirements](README.md#from-source) before building tgrep.
+
 ```bash
 cargo build --release -p tgrep-cli
 python -B scripts/benchmark_worktrees.py --bench-dir /tmp/tgrep-wt-bench \
@@ -820,7 +822,8 @@ into these artifacts or tables.
 
 Python 3.10+, Git, and an already-built `tgrep` binary are required. The harness
 uses only the Python standard library and never builds during measurements.
-Build the exact source revision you intend to measure:
+Check the source build requirements for the revision you intend to measure.
+Build that exact revision:
 
 ```powershell
 cargo build --release --locked

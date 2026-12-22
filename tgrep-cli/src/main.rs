@@ -1710,6 +1710,7 @@ fn run_search(
                 }
             }
             Ok(false) => {}
+            Err(e) if search::is_broken_pipe(&e) => return Ok(()),
             Err(e) => {
                 if !opts.no_messages {
                     eprintln!("tgrep: {e}");
@@ -1723,7 +1724,12 @@ fn run_search(
         }
     }
 
-    writer.finish()?;
+    if let Err(error) = writer.finish() {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
 
     // ripgrep's exit code: 0 on a match with no errors, 2 if anything was
     // reported to stderr, otherwise 1 for "no matches".

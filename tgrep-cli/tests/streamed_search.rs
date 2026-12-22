@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -298,6 +298,151 @@ fn with_stub_server<T>(
 fn stub_reply(result: &serde_json::Value) -> String {
     serde_json::json!({"jsonrpc": "2.0", "id": 1, "instance": STUB_INSTANCE, "result": result})
         .to_string()
+}
+
+fn wait_for_search(mut child: Child) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("search did not stop after stdout closed");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn closed_stdout_stops_scan_and_local_index() {
+    let fixture = TempDir::new().unwrap();
+    let file = fixture.path().join("matches.txt");
+    fs::write(&file, "needle\n".repeat(100_000)).unwrap();
+    let index = TempDir::new().unwrap();
+    let index_dir = index.path().join("index");
+    let output = Command::new(tgrep_bin())
+        .arg("index")
+        .arg(fixture.path())
+        .arg("--index-path")
+        .arg(&index_dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    for args in [
+        vec!["search", "--no-index"],
+        vec!["search"],
+        vec!["search", "--json"],
+        vec!["search", "--stats"],
+    ] {
+        let mut child = Command::new(tgrep_bin())
+            .args(&args)
+            .arg("--index-path")
+            .arg(&index_dir)
+            .arg("needle")
+            .arg(fixture.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0]).unwrap();
+        drop(stdout);
+        let output = wait_for_search(child);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+
+    // A JSON summary can be the first and only output.
+    let mut child = Command::new(tgrep_bin())
+        .args(["search", "--json", "--no-index", "absent"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = wait_for_search(child);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn closed_stdout_does_not_retry_streamed_server_search() {
+    let (fixture, _index, index_dir) = indexed_fixture();
+    let first = first_part_from_a_server(fixture.path(), &index_dir);
+
+    for after_first_part in [false, true] {
+        let (closed, wait_closed) = mpsc::channel::<()>();
+        let part = first.clone();
+        let output = with_stub_server(
+            &index_dir,
+            move |request, mut stream| {
+                assert_eq!(request["params"]["stream"], true);
+                if after_first_part {
+                    writeln!(stream, "{}", stub_reply(&part)).unwrap();
+                }
+                wait_closed.recv_timeout(Duration::from_secs(30)).unwrap();
+                writeln!(stream, "{}", stub_reply(&part)).unwrap();
+            },
+            || {
+                let mut child = Command::new(tgrep_bin())
+                    .arg("--index-path")
+                    .arg(&index_dir)
+                    .arg(MARKER)
+                    .arg(fixture.path())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdout = child.stdout.take().unwrap();
+                if after_first_part {
+                    stdout.read_exact(&mut [0]).unwrap();
+                }
+                drop(stdout);
+                closed.send(()).unwrap();
+                wait_for_search(child)
+            },
+        );
+        assert!(output.status.success(), "{after_first_part}: {output:?}");
+        assert!(output.stderr.is_empty(), "{after_first_part}: {output:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_stdout_error_is_not_a_server_failure() {
+    let (fixture, _index, index_dir) = indexed_fixture();
+    let first = first_part_from_a_server(fixture.path(), &index_dir);
+    let output = with_stub_server(
+        &index_dir,
+        move |_request, mut stream| {
+            writeln!(stream, "{}", stub_reply(&first)).unwrap();
+        },
+        || {
+            Command::new(tgrep_bin())
+                .arg("--index-path")
+                .arg(&index_dir)
+                .arg(MARKER)
+                .arg(fixture.path())
+                .stdout(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/full")
+                        .unwrap(),
+                )
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap()
+        },
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("os error 28"), "{stderr}");
+    assert!(!stderr.contains("falling back"), "{stderr}");
+    assert!(!stderr.contains("results are incomplete"), "{stderr}");
 }
 
 #[test]

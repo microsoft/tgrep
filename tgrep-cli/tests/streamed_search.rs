@@ -373,6 +373,7 @@ fn closed_stdout_stops_scan_and_local_index() {
 fn closed_stdout_does_not_retry_streamed_server_search() {
     let (fixture, _index, index_dir) = indexed_fixture();
     let first = first_part_from_a_server(fixture.path(), &index_dir);
+    let rows = first["matches"].as_array().unwrap().len();
 
     for after_first_part in [false, true] {
         let (closed, wait_closed) = mpsc::channel::<()>();
@@ -397,9 +398,12 @@ fn closed_stdout_does_not_retry_streamed_server_search() {
                     .stderr(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let mut stdout = child.stdout.take().unwrap();
+                let mut stdout = BufReader::new(child.stdout.take().unwrap());
                 if after_first_part {
-                    stdout.read_exact(&mut [0]).unwrap();
+                    for _ in 0..rows {
+                        let mut line = String::new();
+                        assert!(stdout.read_line(&mut line).unwrap() > 0);
+                    }
                 }
                 drop(stdout);
                 closed.send(()).unwrap();

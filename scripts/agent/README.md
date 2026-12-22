@@ -5,6 +5,9 @@ Supports Linux and macOS with Python 3.11+. Run from a tgrep checkout; no Python
 packages or separate MCP bridge need to be installed. This is a local installer,
 not a `curl | sh` endpoint.
 
+If the installer builds tgrep from the checkout, it needs Cargo and Rust 1.88
+or later.
+
 ```bash
 # Interactive selection (agent and project/user scope).
 ./install-agent.sh
@@ -32,8 +35,8 @@ in the session's working directory. A project installation has a fixed root.
 
 The installer uses `--binary`, an executable on `PATH`, or a private copy of the
 checkout's release binary, in that order. If none is available it builds the
-checkout using `cargo build --release --locked -p tgrep-cli`; Cargo must be
-installed. It does not install agent applications or modify your shell PATH.
+checkout using `cargo build --release --locked -p tgrep-cli`.
+It does not install agent applications or modify your shell PATH.
 Installation paths are absolute: run `repair --root /new/project` after moving
 or copying a project, or reinstall/`repair` after changing the Python
 executable. Repair rebases owned file locations and regenerates configuration

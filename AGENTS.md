@@ -43,6 +43,8 @@ and size rules. It is slow on large trees, so use it deliberately.
 
 ## Setup
 
+Installing from a checkout requires Rust 1.88 or later.
+
 ```bash
 brew install tgrep                      # macOS, Linux
 cargo install --path tgrep-cli --locked # from a checkout

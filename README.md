@@ -42,7 +42,8 @@ complete coverage is available.
 For coding agents, see [AGENTS.md](AGENTS.md). To install MCP search tools and
 startup hooks for Codex or pi, run `bash install-agent.sh` from this checkout
 (Linux/macOS, Python 3.11+). See the
-[agent integration guide](scripts/agent/README.md).
+[agent integration guide](scripts/agent/README.md)
+for the requirements when the installer builds tgrep from the checkout.
 
 ## Performance
 
@@ -1472,6 +1473,8 @@ immutable for the lifetime of every view or query holding their reader.
 
 ## Building
 
+See the [Rust requirement](#from-source) before building from a checkout.
+
 ```bash
 cargo build --release --locked  # build optimized binary
 cargo test --workspace          # run tests
@@ -1482,6 +1485,8 @@ make install                    # install to ~/.cargo/bin (Unix)
 ## Installation
 
 ### From source
+
+Source installs require Rust 1.88 or later.
 
 ```bash
 git clone https://github.com/microsoft/tgrep.git

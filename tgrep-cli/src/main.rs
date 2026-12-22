@@ -1645,7 +1645,10 @@ fn list_files(
             continue;
         }
         opts.path_display = target.display();
-        search::list_files(&target.path, index_path, &opts)?;
+        match search::list_files(&target.path, index_path, &opts) {
+            Err(error) if search::is_broken_pipe(&error) => break,
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -1710,7 +1713,12 @@ fn run_search(
                 }
             }
             Ok(false) => {}
-            Err(e) if search::is_broken_pipe(&e) => return Ok(()),
+            // As in ripgrep, a reader that closed stdout ends the search
+            // quietly. This path was writing results, so it counts as a match.
+            Err(e) if search::is_broken_pipe(&e) => {
+                had_matches = true;
+                break;
+            }
             Err(e) => {
                 if !opts.no_messages {
                     eprintln!("tgrep: {e}");
@@ -1724,10 +1732,9 @@ fn run_search(
         }
     }
 
-    if let Err(error) = writer.finish() {
-        if error.kind() == std::io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
+    if let Err(error) = writer.finish()
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
         return Err(error.into());
     }
 

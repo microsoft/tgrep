@@ -144,15 +144,11 @@ pub enum SortKey {
     Created,
 }
 
-fn flush_before_stats(writer: &mut OutputWriter) -> std::io::Result<()> {
-    writer.flush()
-}
-
 pub fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+            .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe)
     })
 }
 
@@ -1952,7 +1948,7 @@ fn render_server_result(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer).map_err(OutputError)?;
+        writer.flush().map_err(OutputError)?;
         // Apply the same scope to per-file totals as to output rows. The
         // server's `num_matches` includes context rows, and
         // rendered spans can split or merge the original matches.
@@ -2236,7 +2232,7 @@ fn search_local_index(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer)?;
+        writer.flush()?;
         let raw = candidate_ids.len() as u64;
         let total = reader.num_files() as u64;
         print_index_stats(&plan_summary(&plan), raw, candidates.len() as u64, total);
@@ -2394,7 +2390,7 @@ fn brute_force_search(
             // Match output is buffered on stdout, while stats go straight to
             // stderr. Flush first so a combined stdout/stderr stream reports
             // the summary after the matches, as ripgrep does.
-            flush_before_stats(writer)?;
+            writer.flush()?;
             let (matches, matched_lines) = writer.match_totals();
             eprintln!(
                 "Brute-force search completed in {:.1}ms (1 file): {matches} matches ({matched_lines} matched lines)",
@@ -2450,7 +2446,7 @@ fn brute_force_search(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer)?;
+        writer.flush()?;
         let (matches, matched_lines) = writer.match_totals();
         eprintln!(
             "Brute-force search completed in {:.1}ms ({} files): {matches} matches ({matched_lines} matched lines)",

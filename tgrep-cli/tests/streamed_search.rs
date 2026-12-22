@@ -315,6 +315,20 @@ fn wait_for_search(mut child: Child) -> std::process::Output {
     }
 }
 
+/// Run `command` with a stdout whose reader is gone before it starts, so its
+/// first write fails.
+fn run_with_closed_stdout(command: &mut Command) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    wait_for_search(
+        command
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
 #[test]
 fn closed_stdout_stops_scan_and_local_index() {
     let fixture = TempDir::new().unwrap();
@@ -355,18 +369,46 @@ fn closed_stdout_stops_scan_and_local_index() {
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
     }
 
-    // A JSON summary can be the first and only output.
+    // An error reported before stdout closed still makes the status 2.
+    let missing = fixture.path().join("missing");
     let mut child = Command::new(tgrep_bin())
-        .args(["search", "--json", "--no-index", "absent"])
-        .arg(&file)
+        .args(["search", "--no-index", "needle"])
+        .arg(&missing)
+        .arg(fixture.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    drop(child.stdout.take());
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
+    drop(stdout);
     let output = wait_for_search(child);
-    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains(&missing.display().to_string()), "{stderr}");
+
+    // A JSON summary can be the first and only output. Without a match the
+    // status is 1, as it is when the summary is read.
+    let output = run_with_closed_stdout(
+        Command::new(tgrep_bin())
+            .args(["search", "--json", "--no-index", "absent"])
+            .arg(&file),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+
+    for args in [vec!["--files", "--no-index"], vec!["--files"]] {
+        let output = run_with_closed_stdout(
+            Command::new(tgrep_bin())
+                .args(&args)
+                .arg("--index-path")
+                .arg(&index_dir)
+                .arg(fixture.path()),
+        );
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
 }
 
 #[test]

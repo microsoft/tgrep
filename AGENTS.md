@@ -263,6 +263,9 @@ easiest format to feed into a "jump to location" step.
 A match plus an error yields `2`, unless `-q` is set, which yields `0`. Same
 as ripgrep.
 
+Piping into `head` is safe: when the reader closes early, tgrep stops quietly,
+and the path whose results were cut off counts as a match.
+
 ## When the index is not used
 
 These fall back to a full scan even with a server running:

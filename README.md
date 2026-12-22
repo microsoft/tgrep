@@ -818,6 +818,10 @@ Same as ripgrep:
 
 A match plus an error yields `2`, unless `-q` is set, which yields `0`.
 
+A reader that closes the output early, as `| head` does, ends the search
+quietly, as in ripgrep. Nothing is reported, and the path whose results were
+cut off counts as a match.
+
 An ignore file that fails to parse is *not* one of these errors. Like ripgrep,
 tgrep reports it on stderr, skips the offending rule and carries on, leaving the
 exit code determined by the search alone. Suppress the message with

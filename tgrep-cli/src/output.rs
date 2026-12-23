@@ -569,7 +569,9 @@ impl OutputWriter {
     /// was a match or context, or how many matches it held if they were located.
     ///
     /// `matched` is the row of a matching line and `spans` its matches inside
-    /// `content`, without those that `--trim` cut off.
+    /// `content`, without those that `--trim` cut off. A `--vimgrep` row of a
+    /// rewritten block holds its own match only, and as in ripgrep its preview
+    /// counts no other.
     fn omit_long_line(
         &self,
         content: &str,

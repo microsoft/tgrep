@@ -5473,6 +5473,21 @@ fn omission_notes_count_every_match_on_the_line() {
                  b.txt:1:6:[Omitted long matching line]\n\
                  b.txt:1:11:[Omitted long matching line]\n",
             ),
+            (
+                &[
+                    "--vimgrep",
+                    "-U",
+                    "-M5",
+                    "--max-columns-preview",
+                    "-g",
+                    "b.txt",
+                    "-r1234",
+                    r"two\nthree|one",
+                ],
+                "b.txt:1:1:1234  [... 0 more matches]\n\
+                 b.txt:1:6:1234  [... 1 more match]\n\
+                 b.txt:1:11:1234  [... 1 more match]\n",
+            ),
         ] {
             let output = tgrep()
                 .current_dir(&root)

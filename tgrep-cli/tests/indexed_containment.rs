@@ -1,3 +1,5 @@
+pub mod rpc;
+
 use assert_cmd::Command;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -324,6 +326,27 @@ fn unix_backslash_names_never_take_another_files_index_key() {
     assert!(stdout.contains("a/b.txt"), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn nonprivate_discovery_falls_back_without_contacting_the_listener() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    rpc::publish_stub(&fixture.index, &listener, "stub");
+    let marker = fixture.index.join("serve.json");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = fixture.query(&fixture.root, &["-F", "--", "needle"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("needle kept"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsafe serve.json"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 /// A server that died without removing `serve.json` leaves its port free for
 /// any other process. Its identity no longer answers there, so clients ignore
 /// the listener's replies and use the on-disk index instead.
@@ -336,16 +359,7 @@ fn a_listener_without_the_recorded_server_identity_is_not_trusted() {
     for reply_instance in [None, Some("someone-else")] {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        fs::write(
-            fixture.index.join("serve.json"),
-            serde_json::json!({
-                "pid": std::process::id(),
-                "port": listener.local_addr().unwrap().port(),
-                "instance": "recorded-server",
-            })
-            .to_string(),
-        )
-        .unwrap();
+        rpc::publish_stub(&fixture.index, &listener, "recorded-server");
         let output = std::thread::scope(|scope| {
             let impostor = scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(30);

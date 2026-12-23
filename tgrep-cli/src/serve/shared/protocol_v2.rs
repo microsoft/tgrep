@@ -87,11 +87,7 @@ impl Authentication {
         } else {
             &self.token
         };
-        token.is_some_and(|token| {
-            // Hash equality is constant-time; identity comparisons are not credentials.
-            token.len() == expected.as_str().len()
-                && blake3::hash(token.as_bytes()) == blake3::hash(expected.as_str().as_bytes())
-        })
+        crate::serve::valid_credential(expected, token)
     }
 }
 

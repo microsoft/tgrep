@@ -10,15 +10,14 @@
 //!
 //! This test pins the watcher shut until the matcher is published.
 
+pub mod rpc;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -69,18 +68,7 @@ fn setup_fixture() -> TempDir {
     dir
 }
 
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
-}
-
-fn search_matches(port: u16, pattern: &str) -> u64 {
+fn search_matches(endpoint: rpc::Endpoint, pattern: &str) -> u64 {
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "search",
@@ -88,31 +76,12 @@ fn search_matches(port: u16, pattern: &str) -> u64 {
         "params": { "pattern": pattern }
     })
     .to_string();
-    let response = send_request(port, &request).expect("search request failed");
+    let response = rpc::send_request(endpoint, &request).expect("search request failed");
     let value: serde_json::Value = serde_json::from_str(&response).expect("invalid JSON response");
     value
         .pointer("/result/num_matches")
         .and_then(|v| v.as_u64())
         .unwrap_or_else(|| panic!("missing num_matches in response: {response}"))
-}
-
-fn wait_for_port(index_dir: &Path) -> u16 {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{p}")).is_ok()
-        {
-            return p as u16;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]
@@ -153,7 +122,7 @@ fn warm_start_cleans_abandoned_build_output_before_serving() {
         .spawn()
         .unwrap();
     let _server = ServerGuard { child };
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     for name in artifacts {
         assert!(!index_dir.join(name).exists(), "{name}");
@@ -163,7 +132,7 @@ fn warm_start_cleans_abandoned_build_output_before_serving() {
         b"recover interrupted publication"
     );
     assert_eq!(fs::read(index_dir.join("unrelated.tmp")).unwrap(), b"keep");
-    assert_eq!(search_matches(port, "startup_cleanup_marker"), 1);
+    assert_eq!(search_matches(endpoint, "startup_cleanup_marker"), 1);
 
     let active_spill = index_dir.join("spill-123-1.tmp");
     fs::write(&active_spill, b"active server output").unwrap();
@@ -250,7 +219,7 @@ fn warm_start_watcher_does_not_index_gitignored_files() {
     // wait below times out and panics.
     let _server = ServerGuard { child };
 
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     // Keep writing past readiness: the matcher is built on a background
     // thread and can land well after the port opens.
@@ -270,12 +239,12 @@ fn warm_start_watcher_does_not_index_gitignored_files() {
     // Positive control: without this a broken search path would let the
     // real assertion below pass for entirely the wrong reason.
     assert!(
-        search_matches(port, "normal_source_marker") > 0,
+        search_matches(endpoint, "normal_source_marker") > 0,
         "expected the indexed source files to be searchable"
     );
 
     assert_eq!(
-        search_matches(port, "gitignored_leak_marker"),
+        search_matches(endpoint, "gitignored_leak_marker"),
         0,
         "watcher indexed a gitignored file during the warm-start window \
          before the .gitignore matcher was published"

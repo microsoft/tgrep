@@ -860,6 +860,26 @@ The server's content cache is limited to 50,000 entries and 1 GiB of decoded
 content, with a 64 MiB per-entry limit. `--files` combines content-index paths
 with a filename-only sidecar for admitted paths without searchable content.
 
+### Ordinary server authentication
+
+Starting with 1.3.4, `tgrep serve` creates a fresh credential on each start
+and publishes it atomically in the index directory's owner-only `serve.json`.
+Startup fails if the file cannot be protected. Keep it out of logs, source
+control and diagnostic bundles. The CLI verifies the file's ownership and
+permissions and authenticates automatically; launch and query flags are unchanged.
+
+**Stop older servers and restart them with the updated binary.** Upgrading
+the client alone does not protect an already running server. Current clients
+ignore legacy or unsafe discovery records and use the local index or scan
+instead. Older clients cannot query the updated server directly.
+
+Direct ordinary RPC clients must include the private `authorization` string
+from that file at the top level of **every** request, including `status`,
+`files`, `search` and `reload` on a reused connection. The server rejects
+missing or invalid credentials before dispatch and closes the connection.
+Check `instance` on every response, including streamed parts; it identifies
+the server but is not a credential. Shared daemon protocols are separate.
+
 ### Shared repository daemon (opt-in)
 
 An agent runtime can explicitly attach linked Git worktrees to one repository
@@ -1463,7 +1483,7 @@ immutable for the lifetime of every view or query holding their reader.
 | `files-extra.bin` | Version 2 filename-only paths, visibility, and file-table identity |
 | `meta.json` | Version, file/trigram counts, timestamps, coverage, visibility, and file-table identity |
 | `filestamps.json` | Per-file metadata, content identities, and version evidence for reconciliation |
-| `serve.json` | Server PID and TCP port (for client discovery) |
+| `serve.json` | Owner-only server PID, TCP port, instance and private RPC credential |
 | `serve.lock` | Exclusive lock preventing multiple servers from owning the same index |
 
 ## Project Structure

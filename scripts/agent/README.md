@@ -152,6 +152,10 @@ Servers intentionally survive agent sessions. There is no idle eviction in
 this version; logs are retained without automatic rotation. Session shutdown
 closes only the pi MCP adapter, not the shared indexing service.
 
+Use tgrep 1.3.4 or later and reinstall the updated adapter together. Stop
+any earlier service before restarting it. The adapter reads the owner-only
+`serve.json` to authenticate status checks; never share or log that file.
+
 ## Ownership, repair and uninstall
 
 The manifest records owned files, checksums, instruction/config blocks and the

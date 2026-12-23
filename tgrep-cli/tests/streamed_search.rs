@@ -3,6 +3,8 @@
 //! reply with the rest. The CLI asks for that whenever its output is one
 //! file's rows after another, and prints the parts as they arrive.
 
+pub mod rpc;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -50,34 +52,15 @@ fn setup_fixture() -> TempDir {
     dir
 }
 
-fn wait_for_port(index_dir: &Path) -> u16 {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(port) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
-        {
-            return port as u16;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Every reply to one search request: the `partial` ones, then the final one.
-fn search_replies(port: u16, params: serde_json::Value) -> Vec<serde_json::Value> {
+fn search_replies(endpoint: rpc::Endpoint, params: serde_json::Value) -> Vec<serde_json::Value> {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "method": "search", "id": 7, "params": params});
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    writeln!(stream, "{request}").unwrap();
+    endpoint.write(&mut stream, request).unwrap();
     stream.flush().unwrap();
     let mut reader = BufReader::new(stream);
     let mut replies = Vec::new();
@@ -157,15 +140,18 @@ fn parts_add_up() {
         .spawn()
         .expect("failed to spawn tgrep serve");
     let _guard = ServerGuard { child };
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
-    let whole = search_replies(port, serde_json::json!({"pattern": MARKER}));
+    let whole = search_replies(endpoint, serde_json::json!({"pattern": MARKER}));
     assert_eq!(whole.len(), 1, "a search that did not ask replies once");
     let whole_files = files_of(&whole[0]);
     assert_eq!(whole_files.len(), FILES);
     assert_eq!(whole[0]["num_matches"], FILES);
 
-    let parts = search_replies(port, serde_json::json!({"pattern": MARKER, "stream": true}));
+    let parts = search_replies(
+        endpoint,
+        serde_json::json!({"pattern": MARKER, "stream": true}),
+    );
     assert!(parts.len() >= 3, "{} replies", parts.len());
     let (last, earlier) = parts.split_last().unwrap();
     let mut searched = 0;
@@ -189,7 +175,7 @@ fn parts_add_up() {
 
     // With a limit, the parts end at the file that reaches it.
     let limited = search_replies(
-        port,
+        endpoint,
         serde_json::json!({"pattern": MARKER, "stream": true, "max_results": 100}),
     );
     let limited_files: Vec<String> = limited.iter().flat_map(files_of).collect();
@@ -238,8 +224,11 @@ fn first_part_from_a_server(root: &Path, index_dir: &Path) -> serde_json::Value 
         .spawn()
         .expect("failed to spawn tgrep serve");
     let _guard = ServerGuard { child };
-    let port = wait_for_port(index_dir);
-    let mut parts = search_replies(port, serde_json::json!({"pattern": MARKER, "stream": true}));
+    let (_, endpoint) = rpc::wait_for_server(index_dir);
+    let mut parts = search_replies(
+        endpoint,
+        serde_json::json!({"pattern": MARKER, "stream": true}),
+    );
     assert!(parts.len() >= 2, "{} replies", parts.len());
     let first = parts.swap_remove(0);
     assert_eq!(first["partial"], true);
@@ -258,16 +247,7 @@ fn with_stub_server<T>(
 ) -> T {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    fs::write(
-        index_dir.join("serve.json"),
-        serde_json::json!({
-            "pid": std::process::id(),
-            "port": listener.local_addr().unwrap().port(),
-            "instance": STUB_INSTANCE,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    rpc::publish_stub(index_dir, &listener, STUB_INSTANCE);
     thread::scope(|scope| {
         let stub = scope.spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(30);

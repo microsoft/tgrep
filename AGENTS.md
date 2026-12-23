@@ -57,8 +57,11 @@ tgrep serve . &
 ```
 
 `serve` builds the index if none exists and answers queries while it builds.
-It writes `.tgrep/serve.json` (PID and port) so clients can find it. Do not
-commit `.tgrep/`; add it to `.gitignore`.
+It writes owner-only `.tgrep/serve.json` (PID, port, instance and a private
+per-launch credential). The CLI authenticates automatically. Never log or
+share the file. Stop and restart older servers when upgrading to 1.3.4 or
+later; a client upgrade alone cannot protect an old server. Do not commit
+`.tgrep/`; add it to `.gitignore`.
 
 Check that a server is up:
 

@@ -345,22 +345,15 @@ impl Drop for ServerChild {
     }
 }
 
-fn rpc(port: u16, method: &str, params: serde_json::Value) -> serde_json::Value {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+fn rpc(info: &ServerInfo, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let stream = info
+        .send_request(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+            }),
+            Duration::from_secs(5),
+        )
         .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    writeln!(
-        stream,
-        "{}",
-        serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-        })
-    )
-    .unwrap();
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response).unwrap();
     serde_json::from_str(&response).unwrap()
@@ -374,13 +367,13 @@ fn killed_server_resumes_its_checkpoint_and_serves_indexed_results() {
     let index_dir = root.join(".tgrep");
     let mut first = ServerChild::start(&root, temp.path().join("first.log"), true);
     first.wait_for(|| index_dir.join("checkpoint-test-paused").exists());
-    let port = ServerInfo::load(&index_dir).unwrap().port;
-    let status = rpc(port, "status", serde_json::json!({}));
+    let info = ServerInfo::load(&index_dir).unwrap();
+    let status = rpc(&info, "status", serde_json::json!({}));
     assert_eq!(status["result"]["indexing"], true);
     assert_eq!(status["result"]["hidden_complete"], false);
     assert!(
         rpc(
-            port,
+            &info,
             "search",
             serde_json::json!({"pattern": "checkpoint_marker"})
         )
@@ -411,19 +404,18 @@ fn killed_server_resumes_its_checkpoint_and_serves_indexed_results() {
     resumed.wait_for(|| {
         ServerInfo::load(&index_dir).is_ok_and(|info| {
             info.pid == resumed_pid
-                && rpc(info.port, "status", serde_json::json!({}))["result"]["hidden_complete"]
-                    == true
+                && rpc(&info, "status", serde_json::json!({}))["result"]["hidden_complete"] == true
         })
     });
     assert!(!spill.exists());
-    let port = ServerInfo::load(&index_dir).unwrap().port;
+    let info = ServerInfo::load(&index_dir).unwrap();
     for marker in [
         "changed_after_restart",
         "created_after_restart",
         &format!("checkpoint_marker_{pending:04}"),
     ] {
         assert_eq!(
-            rpc(port, "search", serde_json::json!({"pattern": marker}))["result"]["num_matches"],
+            rpc(&info, "search", serde_json::json!({"pattern": marker}))["result"]["num_matches"],
             1,
             "{marker}"
         );

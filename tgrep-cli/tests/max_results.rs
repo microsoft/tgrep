@@ -3,13 +3,14 @@
 //! on-disk index, or a server. The server applies the limit itself, so that a
 //! broad query stops reading candidate files instead of only printing fewer.
 
+pub mod rpc;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -106,8 +107,8 @@ fn build_index(root: &str) -> (TempDir, PathBuf) {
     (index, index_dir)
 }
 
-/// A server for `root` and the port it listens on.
-fn start_server(root: &str, index_dir: &Path) -> (ServerGuard, u16) {
+/// A server for `root` and its private RPC endpoint.
+fn start_server(root: &str, index_dir: &Path) -> (ServerGuard, rpc::Endpoint) {
     let child = Command::new(tgrep_bin())
         .args(["serve", root, "--no-watch", "--index-path"])
         .arg(index_dir)
@@ -115,37 +116,18 @@ fn start_server(root: &str, index_dir: &Path) -> (ServerGuard, u16) {
         .spawn()
         .expect("failed to spawn tgrep serve");
     let guard = ServerGuard { child };
-    let port = wait_for_port(index_dir);
-    (guard, port)
+    let (_, endpoint) = rpc::wait_for_server(index_dir);
+    (guard, endpoint)
 }
 
-fn wait_for_port(index_dir: &Path) -> u16 {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(port) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
-        {
-            return port as u16;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn search_rpc(port: u16, params: serde_json::Value) -> serde_json::Value {
+fn search_rpc(endpoint: rpc::Endpoint, params: serde_json::Value) -> serde_json::Value {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "method": "search", "id": 1, "params": params});
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    writeln!(stream, "{request}").unwrap();
+    endpoint.write(&mut stream, request).unwrap();
     stream.flush().unwrap();
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response).unwrap();
@@ -225,7 +207,7 @@ fn index_and_server_stop_at_limit() {
         "a sorted search starts with the first path: {sorted_indexed:?}"
     );
 
-    let (_guard, port) = start_server(root, &index_dir);
+    let (_guard, endpoint) = start_server(root, &index_dir);
 
     let served = search(&[
         "--index-path",
@@ -245,21 +227,21 @@ fn index_and_server_stop_at_limit() {
 
     // The server truncates the reply itself rather than leaving it to the client.
     let limited = search_rpc(
-        port,
+        endpoint,
         serde_json::json!({"pattern": MARKER, "max_results": 3}),
     );
     assert_eq!(limited["matches"].as_array().unwrap().len(), 4, "{limited}");
     assert_eq!(limited["truncated"], true, "{limited}");
 
     let exact = search_rpc(
-        port,
+        endpoint,
         serde_json::json!({"pattern": MARKER, "max_results": 4}),
     );
     assert_eq!(exact["matches"].as_array().unwrap().len(), 4, "{exact}");
     assert_eq!(exact["truncated"], true, "{exact}");
 
     let unreached = search_rpc(
-        port,
+        endpoint,
         serde_json::json!({"pattern": MARKER, "max_results": 1000}),
     );
     assert_eq!(
@@ -269,7 +251,7 @@ fn index_and_server_stop_at_limit() {
     );
     assert!(unreached.get("truncated").is_none(), "{unreached}");
 
-    let unlimited = search_rpc(port, serde_json::json!({"pattern": MARKER}));
+    let unlimited = search_rpc(endpoint, serde_json::json!({"pattern": MARKER}));
     assert_eq!(
         unlimited["matches"].as_array().unwrap().len(),
         FILES * LINES_PER_FILE,
@@ -323,7 +305,7 @@ fn multiline_counts_source_lines() {
     check("scan", &["--no-index"]);
     check("on-disk index", &["--index-path", index_arg]);
 
-    let (_guard, port) = start_server(root, &index_dir);
+    let (_guard, endpoint) = start_server(root, &index_dir);
     check("server", &["--index-path", index_arg]);
 
     // The count carries from one search path to the next.
@@ -336,7 +318,7 @@ fn multiline_counts_source_lines() {
     assert_eq!(search(&args).len(), 2, "server, three paths");
 
     let limited = search_rpc(
-        port,
+        endpoint,
         serde_json::json!({
             "pattern": pattern, "multiline": true, "vimgrep": true, "max_results": 3,
         }),

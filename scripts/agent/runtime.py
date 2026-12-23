@@ -13,6 +13,7 @@ from pathlib import Path
 import selectors
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -132,9 +133,17 @@ class Runtime:
 
     def status(self):
         try:
-            info = json.loads((self.index / "serve.json").read_text())
+            fd = os.open(self.index / "serve.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as marker:
+                metadata = os.fstat(fd)
+                if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                        or metadata.st_mode & 0o077 or metadata.st_size > 65536):
+                    return None
+                info = json.loads(marker.read(65536))
             if (not isinstance(info, dict) or type(info.get("port")) is not int or type(info.get("pid")) is not int
-                    or info["pid"] <= 0):
+                    or info["pid"] <= 0 or not 0 < info["port"] <= 65535
+                    or not isinstance(info.get("authorization"), str) or len(info["authorization"]) != 32
+                    or not isinstance(info.get("instance"), str) or not info["instance"]):
                 return None
             try:
                 # A stale record can outlive its server while another process
@@ -143,10 +152,12 @@ class Runtime:
             except OSError:
                 return None
             with socket.create_connection(("127.0.0.1", info["port"]), timeout=0.3) as sock:
-                sock.sendall(b'{"jsonrpc":"2.0","id":1,"method":"status"}\n')
+                request = {"jsonrpc": "2.0", "id": 1, "method": "status", "authorization": info["authorization"]}
+                sock.sendall(json.dumps(request).encode() + b"\n")
                 with sock.makefile("rb") as stream:
                     reply = json.loads(stream.readline(65536))
-            if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != 1:
+            if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != 1
+                    or reply.get("instance") != info["instance"]):
                 return None
             result = reply.get("result")
             if not isinstance(result, dict) or type(result.get("num_files")) is not int:

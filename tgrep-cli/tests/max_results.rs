@@ -433,3 +433,36 @@ fn conflicting_modes_rejected() {
         );
     }
 }
+
+/// Only the last output mode has to work with `--max-results`.
+#[test]
+fn overridden_modes_do_not_conflict() {
+    let fixture = setup_fixture();
+    let root = fixture.path().to_str().unwrap();
+    for mode in ["-l", "--files-without-match", "-c", "--count-matches"] {
+        for (first, command, last, accepted) in [
+            (mode, None, "--json", true),
+            (mode, Some("search"), "--json", true),
+            ("--json", None, mode, false),
+            ("--json", Some("search"), mode, false),
+        ] {
+            let output = Command::new(tgrep_bin())
+                .args(["--no-index", "--max-results", "2", first])
+                .args(command)
+                .args([last, MARKER, root])
+                .output()
+                .expect("failed to run tgrep");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(if accepted { 0 } else { 2 }),
+                "{first} {command:?} {last}: {stderr}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).contains("\"type\":\"match\""),
+                accepted,
+                "{first} {command:?} {last}"
+            );
+        }
+    }
+}

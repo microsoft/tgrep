@@ -152,7 +152,7 @@ struct Cli {
         global = true,
         value_name = "NUM",
         value_parser = clap::value_parser!(u64).range(1..),
-        conflicts_with_all = ["files_only", "files_without_match", "count", "count_matches", "quiet", "list_files"]
+        conflicts_with_all = ["quiet", "list_files"]
     )]
     max_results: Option<u64>,
 
@@ -940,6 +940,24 @@ impl Cli {
             scope = subcommand;
         }
         cli.resolve_ordered_args(&matches, &args);
+        // The last output mode overrides the others, so clap cannot know which
+        // one `--max-results` has to work with.
+        let mode = [
+            (cli.files_only, "--files-with-matches"),
+            (cli.files_without_match, "--files-without-match"),
+            (cli.count, "--count"),
+            (cli.count_matches, "--count-matches"),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag));
+        if let Some(mode) = mode
+            && cli.max_results.is_some()
+        {
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--max-results <NUM>' cannot be used with '{mode}'"),
+            ));
+        }
         // `-e`/`-f` are global, so a parent command's patterns satisfy
         // `search` too. Clap validates each scope on its own, so the
         // positional pattern can only be required once all scopes are read.

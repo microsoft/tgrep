@@ -98,12 +98,14 @@ struct Cli {
     invert_match: bool,
 
     /// Additional patterns (can be specified multiple times).
-    #[arg(short = 'e', long = "regexp", global = true, action = clap::ArgAction::Append)]
+    ///
+    /// The value is taken as is, so a pattern may start with a dash: `-e -foo`.
+    #[arg(short = 'e', long = "regexp", global = true, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     regexp: Vec<String>,
 
     /// Read patterns verbatim, one per line. Empty lines match every input line.
     /// Repeatable; combines with -e in command-line order.
-    #[arg(short = 'f', long = "file", global = true, action = clap::ArgAction::Append)]
+    #[arg(short = 'f', long = "file", global = true, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pattern_file: Vec<String>,
 
     /// `-e` and `-f` in command-line order, across command scopes.
@@ -166,11 +168,11 @@ struct Cli {
     ///
     /// With an index, globs filter the indexed corpus. Use --no-index to let
     /// positive globs reinclude ignored files.
-    #[arg(short = 'g', long = "glob", global = true, action = clap::ArgAction::Append)]
+    #[arg(short = 'g', long = "glob", global = true, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     glob: Vec<String>,
 
     /// Like --glob, but case-insensitive.
-    #[arg(long = "iglob", global = true, action = clap::ArgAction::Append)]
+    #[arg(long = "iglob", global = true, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     iglob: Vec<String>,
 
     /// Treat all --glob patterns as case-insensitive.
@@ -394,7 +396,13 @@ struct Cli {
     dfa_size_limit: Option<String>,
 
     /// Replace each match with TEXT. Capture groups are available as $1, ${name}.
-    #[arg(short = 'r', long = "replace", value_name = "TEXT", global = true)]
+    #[arg(
+        short = 'r',
+        long = "replace",
+        value_name = "TEXT",
+        global = true,
+        allow_hyphen_values = true
+    )]
     replace: Option<String>,
 
     /// Print both matching and non-matching lines.
@@ -439,7 +447,12 @@ struct Cli {
     pretty: bool,
 
     /// String printed between non-contiguous context blocks.
-    #[arg(long = "context-separator", value_name = "SEP", global = true)]
+    #[arg(
+        long = "context-separator",
+        value_name = "SEP",
+        global = true,
+        allow_hyphen_values = true
+    )]
     context_separator: Option<String>,
 
     /// Never print a context separator.
@@ -447,11 +460,21 @@ struct Cli {
     no_context_separator: bool,
 
     /// Separator between the path/line/column fields of a matching line.
-    #[arg(long = "field-match-separator", value_name = "SEP", global = true)]
+    #[arg(
+        long = "field-match-separator",
+        value_name = "SEP",
+        global = true,
+        allow_hyphen_values = true
+    )]
     field_match_separator: Option<String>,
 
     /// Separator between the path/line/column fields of a context line.
-    #[arg(long = "field-context-separator", value_name = "SEP", global = true)]
+    #[arg(
+        long = "field-context-separator",
+        value_name = "SEP",
+        global = true,
+        allow_hyphen_values = true
+    )]
     field_context_separator: Option<String>,
 
     /// Character to use as the path separator in output.
@@ -480,7 +503,7 @@ struct Cli {
     one_file_system: bool,
 
     /// Read extra ignore globs from PATH. Repeatable; later files take precedence.
-    #[arg(long = "ignore-file", value_name = "PATH", global = true, action = clap::ArgAction::Append)]
+    #[arg(long = "ignore-file", value_name = "PATH", global = true, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     ignore_file: Vec<String>,
 
     /// Match --ignore-file globs case-insensitively.
@@ -1797,6 +1820,10 @@ mod tests {
             (
                 vec!["-e", "foo", "search", "-e", "bar", "data"],
                 vec![regexp("foo"), regexp("bar")],
+            ),
+            (
+                vec!["-e", "--foo", "search", "-e", "--", "-f", "-a", "data"],
+                vec![regexp("--foo"), regexp("--"), file("-a")],
             ),
             (
                 vec!["-f", "a", "search", "-f", "b", "data"],

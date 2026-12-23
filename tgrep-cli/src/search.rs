@@ -144,11 +144,26 @@ pub enum SortKey {
     Created,
 }
 
-fn flush_before_stats(writer: &mut OutputWriter) -> Result<()> {
-    match writer.flush() {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(error.into()),
+pub fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe)
+    })
+}
+
+#[derive(Debug)]
+struct OutputError(std::io::Error);
+
+impl std::fmt::Display for OutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for OutputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
     }
 }
 
@@ -1075,6 +1090,7 @@ pub fn run(
     {
         match search_via_server(&info, &root, &index_root, &scope, opts, ci, writer) {
             Ok(had_matches) => return Ok(had_matches),
+            Err(error) if error.downcast_ref::<OutputError>().is_some() => return Err(error),
             Err(error) => eprintln!(
                 "Server unavailable or incompatible ({error}), falling back to local index"
             ),
@@ -1327,6 +1343,7 @@ fn render_server_reply(
                     return Ok(had_matches);
                 }
             }
+            Err(error) if error.downcast_ref::<OutputError>().is_some() => return Err(error),
             // Nothing has been reported yet, so the search can still be done
             // another way. Parts without matches have counted the files they
             // searched, which that search will count again.
@@ -1759,7 +1776,7 @@ fn render_server_result(
             if let Some(file) = m.get("file").and_then(|f| f.as_str())
                 && seen.insert(file.to_string())
             {
-                writer.write_file(file)?;
+                writer.write_file(file).map_err(OutputError)?;
             }
         }
     } else if opts.count_matches {
@@ -1767,7 +1784,7 @@ fn render_server_result(
         // response must not mix guessed counts with a local fallback.
         let counts = original_match_counts(matches, file_stats.as_deref(), opts.invert_match)?;
         for (file, count) in counts {
-            writer.write_count(file, count)?;
+            writer.write_count(file, count).map_err(OutputError)?;
         }
     } else if opts.count {
         // New servers project `FileMatches::matched_lines` into one count row.
@@ -1812,7 +1829,7 @@ fn render_server_result(
                 .copied()
                 .or_else(|| lines.get(file).map(|l| l.len()))
                 .unwrap_or(0);
-            writer.write_count(file, n)?;
+            writer.write_count(file, n).map_err(OutputError)?;
         }
     } else {
         // Each file's matching lines, for `--max-results`, when the reply
@@ -1862,17 +1879,23 @@ fn render_server_result(
                 .and_then(|r| r.as_str())
                 .and_then(crate::output::base64_decode);
             if mtype == "context" {
-                writer.write_context_separator(file, line)?;
-                writer.write_context_line(&ContextLine {
-                    file: file.to_string(),
-                    line_number: line,
-                    content: content.to_string(),
-                    absolute_offset: offset,
-                    terminator_len,
-                    raw,
-                })?;
+                writer
+                    .write_context_separator(file, line)
+                    .map_err(OutputError)?;
+                writer
+                    .write_context_line(&ContextLine {
+                        file: file.to_string(),
+                        line_number: line,
+                        content: content.to_string(),
+                        absolute_offset: offset,
+                        terminator_len,
+                        raw,
+                    })
+                    .map_err(OutputError)?;
             } else if mtype == "binary" {
-                writer.write_binary_note(file, offset)?;
+                writer
+                    .write_binary_note(file, offset)
+                    .map_err(OutputError)?;
             } else {
                 let spans = server_spans(m.get("spans"));
                 let raw = raw.map(|bytes| crate::output::RawLine {
@@ -1889,28 +1912,32 @@ fn render_server_result(
                         .map(|t| t.as_str().unwrap_or("").to_string())
                         .collect()
                 });
-                writer.write_context_separator(file, block.map_or(line, |b| b.0))?;
-                writer.write_match(&Match {
-                    file: file.to_string(),
-                    line_number: line,
-                    content: content.to_string(),
-                    columns: m
-                        .get("columns")
-                        .and_then(|c| c.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|c| c.as_u64().map(|c| c as usize))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    spans,
-                    absolute_offset: offset,
-                    terminator_len,
-                    block,
-                    hidden: m.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false),
-                    replacements,
-                    raw,
-                })?;
+                writer
+                    .write_context_separator(file, block.map_or(line, |b| b.0))
+                    .map_err(OutputError)?;
+                writer
+                    .write_match(&Match {
+                        file: file.to_string(),
+                        line_number: line,
+                        content: content.to_string(),
+                        columns: m
+                            .get("columns")
+                            .and_then(|c| c.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|c| c.as_u64().map(|c| c as usize))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        spans,
+                        absolute_offset: offset,
+                        terminator_len,
+                        block,
+                        hidden: m.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false),
+                        replacements,
+                        raw,
+                    })
+                    .map_err(OutputError)?;
             }
         }
     }
@@ -1921,7 +1948,7 @@ fn render_server_result(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer)?;
+        writer.flush().map_err(OutputError)?;
         // Apply the same scope to per-file totals as to output rows. The
         // server's `num_matches` includes context rows, and
         // rendered spans can split or merge the original matches.
@@ -1970,7 +1997,7 @@ fn render_server_result(
         );
     }
 
-    writer.flush()?;
+    writer.flush().map_err(OutputError)?;
     Ok(had_matches)
 }
 
@@ -2205,7 +2232,7 @@ fn search_local_index(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer)?;
+        writer.flush()?;
         let raw = candidate_ids.len() as u64;
         let total = reader.num_files() as u64;
         print_index_stats(&plan_summary(&plan), raw, candidates.len() as u64, total);
@@ -2363,7 +2390,7 @@ fn brute_force_search(
             // Match output is buffered on stdout, while stats go straight to
             // stderr. Flush first so a combined stdout/stderr stream reports
             // the summary after the matches, as ripgrep does.
-            flush_before_stats(writer)?;
+            writer.flush()?;
             let (matches, matched_lines) = writer.match_totals();
             eprintln!(
                 "Brute-force search completed in {:.1}ms (1 file): {matches} matches ({matched_lines} matched lines)",
@@ -2419,7 +2446,7 @@ fn brute_force_search(
         // Match output is buffered on stdout, while stats go straight to
         // stderr. Flush first so a combined stdout/stderr stream reports the
         // summary after the matches, as ripgrep does.
-        flush_before_stats(writer)?;
+        writer.flush()?;
         let (matches, matched_lines) = writer.match_totals();
         eprintln!(
             "Brute-force search completed in {:.1}ms ({} files): {matches} matches ({matched_lines} matched lines)",

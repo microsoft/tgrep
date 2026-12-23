@@ -5344,6 +5344,76 @@ fn vimgrep_output_format() {
     }
 }
 
+/// As in ripgrep, the options that shape a matching line's fields and limit
+/// its length apply to `--vimgrep` rows as well.
+#[test]
+fn vimgrep_rows_honor_the_output_options() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "one foo two foo end\nnone\n").unwrap();
+
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        for (args, expected) in [
+            (
+                vec!["-I"],
+                "1:5:one foo two foo end\n1:13:one foo two foo end\n",
+            ),
+            (
+                vec!["-N"],
+                "a.txt:5:one foo two foo end\na.txt:13:one foo two foo end\n",
+            ),
+            (
+                vec!["--no-column"],
+                "a.txt:1:one foo two foo end\na.txt:1:one foo two foo end\n",
+            ),
+            (
+                vec!["-b"],
+                "a.txt:1:5:4:one foo two foo end\na.txt:1:13:12:one foo two foo end\n",
+            ),
+            (vec!["-bo"], "a.txt:1:5:4:foo\na.txt:1:13:12:foo\n"),
+            (
+                vec!["-b", "-r", "X"],
+                "a.txt:1:5:4:one X two X end\na.txt:1:11:10:one X two X end\n",
+            ),
+            (
+                vec!["--field-match-separator", "|"],
+                "a.txt|1|5|one foo two foo end\na.txt|1|13|one foo two foo end\n",
+            ),
+            (
+                vec!["-M", "10"],
+                "a.txt:1:5:[Omitted long line with 2 matches]\n\
+                 a.txt:1:13:[Omitted long line with 2 matches]\n",
+            ),
+            (
+                vec!["-M", "10", "--max-columns-preview"],
+                "a.txt:1:5:one foo tw [... 1 more match]\n\
+                 a.txt:1:13:one foo tw [... 1 more match]\n",
+            ),
+            (vec!["-v"], "a.txt:2:none\n"),
+            (
+                vec!["--heading", "-A1"],
+                "a.txt:1:5:one foo two foo end\n\
+                 a.txt:1:13:one foo two foo end\na.txt-2-none\n",
+            ),
+        ] {
+            let output = tgrep()
+                .current_dir(&root)
+                .args(backend)
+                .args(["--stats", "--vimgrep", "foo"])
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{args:?} {marker}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains(marker));
+        }
+    });
+}
+
 #[test]
 fn vimgrep_column_is_one_based() {
     let dir = setup_fixture();
@@ -8458,6 +8528,53 @@ fn max_columns_omits_long_lines() {
         .assert()
         .success()
         .stdout(predicate::str::contains("[Omitted long matching line]"));
+}
+
+/// A line is omitted for its length alone, also when it happens to be exactly
+/// as long as the note that replaces it. The note counts the matches whenever
+/// they had to be located, as ripgrep's does.
+#[test]
+fn max_columns_omits_a_line_as_long_as_its_note() {
+    let dir = TempDir::new().unwrap();
+    let note = "[Omitted long matching line]";
+    let line = format!("{:x<1$}", "foo foo", note.len());
+    fs::write(dir.path().join("a.txt"), format!("{line}\n")).unwrap();
+
+    for (args, expected) in [
+        (vec![], format!("{note}\n")),
+        (vec!["-v", "bar"], format!("{note}\n")),
+        (
+            vec!["--column"],
+            "1:1:[Omitted long line with 2 matches]\n".to_string(),
+        ),
+        (
+            vec!["-r", "a much longer text"],
+            "[Omitted long line with 2 matches]\n".to_string(),
+        ),
+        (
+            vec!["--max-columns-preview"],
+            "foo f [... omitted end of long line]\n".to_string(),
+        ),
+        (
+            vec!["--column", "--max-columns-preview"],
+            "1:1:foo f [... 0 more matches]\n".to_string(),
+        ),
+        (vec!["-M", "29"], format!("{line}\n")),
+    ] {
+        let mut cmd = tgrep();
+        cmd.current_dir(dir.path()).arg("--no-index");
+        if !args.contains(&"-M") {
+            cmd.args(["-M", "5"]);
+        }
+        if !args.contains(&"bar") {
+            cmd.arg("foo");
+        }
+        cmd.args(&args)
+            .arg("a.txt")
+            .assert()
+            .success()
+            .stdout(expected);
+    }
 }
 
 #[test]

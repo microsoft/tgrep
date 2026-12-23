@@ -567,33 +567,40 @@ impl OutputWriter {
     /// preview still reports how many bytes were dropped from the full line. A
     /// suppressed line is still printed, as a placeholder that names whether it
     /// was a match or context, or how many matches it held if they were located.
+    ///
+    /// `matched` is the row of a matching line and `spans` its matches inside
+    /// `content`, without those that `--trim` cut off.
     fn omit_long_line(
         &self,
         content: &str,
         terminator_len: usize,
-        is_match: bool,
+        matched: Option<&Match>,
         spans: &[(usize, usize)],
     ) -> Option<String> {
         let limit = self.config.max_columns?;
         if content.len() + terminator_len <= limit {
             return None;
         }
-        let count_matches =
-            self.config.count_omitted_matches && !self.config.only_matching && !spans.is_empty();
+        let located = matched.filter(|_| self.config.count_omitted_matches);
+        let matches = located.map_or(0, |m| m.spans.len());
         Some(if self.config.max_columns_preview {
             let cut = floor_boundary(content, limit);
             let preview = &content[..cut];
-            if count_matches {
+            if matches > 0 {
                 let more = spans.iter().filter(|&&(start, _)| start >= cut).count();
                 let noun = if more == 1 { "match" } else { "matches" };
                 format!("{preview} [... {more} more {noun}]")
             } else {
                 format!("{preview} [... omitted end of long line]")
             }
-        } else if count_matches {
-            format!("[Omitted long line with {} matches]", spans.len())
-        } else if is_match {
-            "[Omitted long matching line]".to_string()
+        } else if let Some(m) = matched {
+            // `-o` prints one match, and a rewritten block's rows do not know
+            // how many it held.
+            if matches > 0 && !self.config.only_matching && m.block.is_none() {
+                format!("[Omitted long line with {matches} matches]")
+            } else {
+                "[Omitted long matching line]".to_string()
+            }
         } else {
             "[Omitted long context line]".to_string()
         })
@@ -673,7 +680,7 @@ impl OutputWriter {
             self.ensure_heading(&ctx.file)?;
         }
         let (content, _) = self.trim_adjust(&ctx.content, &[]);
-        let omitted = self.omit_long_line(content, ctx.terminator_len, false, &[]);
+        let omitted = self.omit_long_line(content, ctx.terminator_len, None, &[]);
         let content = omitted.as_deref().unwrap_or(content);
         let prefix =
             self.field_prefix(&ctx.file, ctx.line_number, None, ctx.absolute_offset, false);
@@ -709,7 +716,7 @@ impl OutputWriter {
                 if !self.config.no_filename {
                     self.ensure_heading(&m.file)?;
                 }
-                let rendered = self.render_line(&content, &spans, m.terminator_len);
+                let rendered = self.render_line(m, &content, &spans);
                 let prefix =
                     self.field_prefix(&m.file, m.line_number, m.column(), m.absolute_offset, true);
                 writeln!(self.stdout, "{prefix}{rendered}")?;
@@ -718,16 +725,18 @@ impl OutputWriter {
                 // ripgrep emits one row per match, not per matching line, so
                 // editors can step through every hit. An inverted match has no
                 // position, and `-o` has already made a row of each match.
-                let rendered = self.render_line(&content, &spans, m.terminator_len);
-                let positions: Vec<_> = if m.columns.is_empty() || self.config.only_matching {
-                    vec![(m.column(), m.absolute_offset)]
-                } else {
-                    let offset = |column: usize| m.absolute_offset + column.saturating_sub(1);
-                    m.columns.iter().map(|&c| (Some(c), offset(c))).collect()
-                };
-                for (column, offset) in positions {
+                let rendered = self.render_line(m, &content, &spans);
+                let single = m.columns.is_empty() || self.config.only_matching;
+                let mut write_row = |column, offset| {
                     let prefix = self.field_prefix(&m.file, m.line_number, column, offset, true);
-                    writeln!(self.stdout, "{prefix}{rendered}")?;
+                    writeln!(self.stdout, "{prefix}{rendered}")
+                };
+                if single {
+                    write_row(m.column(), m.absolute_offset)?;
+                } else {
+                    for &column in &m.columns {
+                        write_row(Some(column), m.absolute_offset + column.saturating_sub(1))?;
+                    }
                 }
             }
             OutputFormat::Json => {
@@ -873,13 +882,8 @@ impl OutputWriter {
 
     /// The text of a matching line: its note if `-M` omits it, otherwise the
     /// line with its matches highlighted.
-    fn render_line(
-        &self,
-        content: &str,
-        spans: &[(usize, usize)],
-        terminator_len: usize,
-    ) -> String {
-        self.omit_long_line(content, terminator_len, true, spans)
+    fn render_line(&self, m: &Match, content: &str, spans: &[(usize, usize)]) -> String {
+        self.omit_long_line(content, m.terminator_len, Some(m), spans)
             .unwrap_or_else(|| self.highlight(content, spans))
     }
 

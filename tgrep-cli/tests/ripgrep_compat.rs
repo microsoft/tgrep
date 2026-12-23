@@ -5414,6 +5414,83 @@ fn vimgrep_rows_honor_the_output_options() {
     });
 }
 
+/// The note for an over-long line counts the matches that `--trim` cut off. A
+/// row of a multiline rewrite does not know how many its block held.
+#[test]
+fn omission_notes_count_every_match_on_the_line() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "  hello hello\n").unwrap();
+    fs::write(root.join("b.txt"), "one two\nthree one\n").unwrap();
+
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        for (args, expected) in [
+            (
+                &["--vimgrep", "--trim", "-M5", "-g", "a.txt", " +"][..],
+                "a.txt:1:1:[Omitted long line with 2 matches]\n\
+                 a.txt:1:8:[Omitted long line with 2 matches]\n",
+            ),
+            (
+                &["--column", "--trim", "-M5", "-g", "a.txt", "-N", " +"],
+                "a.txt:1:[Omitted long line with 2 matches]\n",
+            ),
+            (
+                &[
+                    "--column",
+                    "--trim",
+                    "-M5",
+                    "--max-columns-preview",
+                    "-g",
+                    "a.txt",
+                    "-N",
+                    "^ +",
+                ],
+                "a.txt:1:hello [... 0 more matches]\n",
+            ),
+            (
+                &[
+                    "-No",
+                    "-M3",
+                    "--max-columns-preview",
+                    "-g",
+                    "a.txt",
+                    "hello",
+                ],
+                "a.txt:hel [... 0 more matches]\na.txt:hel [... 0 more matches]\n",
+            ),
+            (
+                &[
+                    "--vimgrep",
+                    "-U",
+                    "-M5",
+                    "-g",
+                    "b.txt",
+                    "-r1234",
+                    r"two\nthree|one",
+                ],
+                "b.txt:1:1:[Omitted long matching line]\n\
+                 b.txt:1:6:[Omitted long matching line]\n\
+                 b.txt:1:11:[Omitted long matching line]\n",
+            ),
+        ] {
+            let output = tgrep()
+                .current_dir(&root)
+                .args(backend)
+                .args(["--stats", "--no-heading"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{args:?} {marker}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains(marker));
+        }
+    });
+}
+
 #[test]
 fn vimgrep_column_is_one_based() {
     let dir = setup_fixture();

@@ -604,6 +604,15 @@ fn check_plain_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
 }
 
 fn open_plain_output(path: &Path, read: bool, truncate: bool) -> io::Result<File> {
+    open_plain_output_with(path, read, truncate, || {})
+}
+
+fn open_plain_output_with(
+    path: &Path,
+    read: bool,
+    truncate: bool,
+    before_open: impl FnOnce(),
+) -> io::Result<File> {
     reject_linked_file(path)?;
     let mut options = File::options();
     // Truncate only after the opened handle is known to be an ordinary file.
@@ -617,18 +626,78 @@ fn open_plain_output(path: &Path, read: bool, truncate: bool) -> io::Result<File
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        // Deduplicated and similar files are reparse points without being links;
-        // their filter driver must still handle the open.
-        if !fs::symlink_metadata(path).is_ok_and(|metadata| is_reparse(&metadata)) {
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    before_open();
     let file = options.open(path)?;
-    check_plain_file(path, &file.metadata()?)?;
+    let metadata = file.metadata()?;
+    check_plain_file(path, &metadata)?;
+    #[cfg(windows)]
+    let file = if is_reparse(&metadata) {
+        reopen_through_filter(path, file, &mut options)?
+    } else {
+        file
+    };
     if truncate {
+        if hard_links(&file)? > 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite hard-linked index file: {}",
+                    path.display()
+                ),
+            ));
+        }
         file.set_len(0)?;
     }
     Ok(file)
+}
+
+/// Reopen a deduplicated or similar file, which is a reparse point without being
+/// a link, so its filter driver handles the I/O. Both handles must name the same
+/// file, because this open would follow a link that replaced it.
+#[cfg(windows)]
+fn reopen_through_filter(
+    path: &Path,
+    file: File,
+    options: &mut fs::OpenOptions,
+) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let expected = same_file::Handle::from_file(file)?;
+    let reopened = same_file::Handle::from_file(options.custom_flags(0).open(path)?)?;
+    if reopened != expected {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("index file changed while opening: {}", path.display()),
+        ));
+    }
+    reopened.as_file().try_clone()
+}
+
+fn hard_links(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the borrowed file owns a live handle and the output is correctly sized.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
 }
 
 /// Create or truncate an ordinary index output file without following links.

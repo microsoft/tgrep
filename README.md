@@ -35,9 +35,11 @@ Explicit file arguments and `--no-index --follow` retain their normal scan
 semantics.
 
 `index` and `serve` write only to ordinary files in the index directory. They refuse
-linked index files, and an index directory reached through a symlink or junction
+symlinked index files, and an index directory reached through a symlink or junction
 inside the repository. Links outside the repository are followed. To keep the
-index elsewhere, pass its real location with `--index-path`.
+index elsewhere, pass its real location with `--index-path`. They also refuse to
+overwrite a hard-linked index file in place, for example in a checkout copied with
+`cp -al`; delete the copied `.tgrep` directory and rebuild.
 
 **Indexes can lag filesystem changes.** The server updates asynchronously;
 without a server, rerun `tgrep index .` after changes. Use `--no-index` when a

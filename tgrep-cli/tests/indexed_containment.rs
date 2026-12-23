@@ -842,3 +842,38 @@ fn index_and_serve_refuse_linked_index_files() {
         }
     }
 }
+
+#[test]
+fn index_leaves_hard_linked_files_unchanged() {
+    // The stamp file is replaced rather than rewritten, so only it can succeed.
+    for (name, succeeds) in [
+        ("meta.json", false),
+        ("index.bin", false),
+        ("filestamps.json", true),
+    ] {
+        let case = tempfile::tempdir().unwrap();
+        let root = case.path().join("repo");
+        let index_dir = root.join(".tgrep");
+        let original = case.path().join("target.txt");
+        fs::create_dir_all(&index_dir).unwrap();
+        fs::write(root.join("code.rs"), "fn alpha_marker() {}\n").unwrap();
+        fs::write(&original, b"ORIGINAL_CONTENT").unwrap();
+        fs::hard_link(&original, index_dir.join(name)).unwrap();
+
+        let output = Command::cargo_bin("tgrep")
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .current_dir(&root)
+            .args(["index", "."])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(fs::read(&original).unwrap(), b"ORIGINAL_CONTENT", "{name}");
+        assert_eq!(output.status.success(), succeeds, "{name}: {stderr}");
+        assert_eq!(
+            stderr.contains("hard-linked index file"),
+            !succeeds,
+            "{name}: {stderr}"
+        );
+    }
+}

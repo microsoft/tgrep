@@ -504,3 +504,47 @@ fn linked_index_directory_targets_resolve_like_the_filesystem() {
     assert!(reject_linked_dir(&repo, &base.join("loop")).is_err());
     reject_linked_dir(&repo, &base.join("relative/../deep")).unwrap();
 }
+
+#[test]
+fn hard_linked_index_files_are_not_overwritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let linked = temp.path().join("meta.json");
+    fs::write(&original, "original").unwrap();
+    fs::hard_link(&original, &linked).unwrap();
+
+    assert!(write_plain_file(&linked, b"new").is_err());
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    // Opening a lock file leaves its contents alone, so it stays allowed.
+    drop(open_plain_file_rw(&linked).unwrap());
+
+    fs::remove_file(&original).unwrap();
+    write_plain_file(&linked, b"new").unwrap();
+    assert_eq!(fs::read_to_string(&linked).unwrap(), "new");
+}
+
+#[test]
+fn index_file_replaced_by_a_link_before_opening_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let output = temp.path().join("meta.json");
+    fs::write(&original, "original").unwrap();
+    fs::write(&output, "index").unwrap();
+    let linked = std::cell::Cell::new(true);
+    let result = open_plain_output_with(&output, false, true, || {
+        fs::remove_file(&output).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&original, &output).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&original, &output) {
+            Ok(()) => {}
+            // Creating symlinks needs a privilege the test account may lack.
+            Err(error) if error.raw_os_error() == Some(1314) => linked.set(false),
+            Err(error) => panic!("{error}"),
+        }
+    });
+    if linked.get() {
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    }
+}

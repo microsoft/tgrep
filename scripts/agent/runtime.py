@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -82,6 +83,24 @@ def reject_symlinks(path):
             raise ValueError(f"Refusing symlink in service state path: {component}")
 
 
+def has_extended_acl(fd):
+    """Darwin ACLs grant access independently of mode bits; tgrep rejects them too."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_fd.argtypes = [ctypes.c_int]
+    libc.acl_get_fd.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
+    acl = libc.acl_get_fd(fd)
+    if acl is None:
+        # ENOENT means no ACL. Treat any other failure as unsafe.
+        return ctypes.get_errno() != errno.ENOENT
+    libc.acl_free(acl)
+    return True
+
+
 def validate(name: str, args: dict) -> dict:
     tool = next((t for t in TOOLS if t["name"] == name), None)
     if tool is None or not isinstance(args, dict):
@@ -137,7 +156,7 @@ class Runtime:
             with os.fdopen(fd, "rb") as marker:
                 metadata = os.fstat(fd)
                 if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-                        or metadata.st_mode & 0o077 or metadata.st_size > 65536):
+                        or metadata.st_mode & 0o077 or metadata.st_size > 65536 or has_extended_acl(fd)):
                     return None
                 info = json.loads(marker.read(65536))
             if (not isinstance(info, dict) or type(info.get("port")) is not int or type(info.get("pid")) is not int

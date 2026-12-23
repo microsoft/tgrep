@@ -222,6 +222,9 @@ impl ServerInfo {
     }
 
     pub fn load(index_dir: &Path) -> Result<Self> {
+        // `serve` publishes to the resolved index directory, and the private
+        // reader rejects a linked parent. The record itself must not be a link.
+        let index_dir = std::fs::canonicalize(index_dir)?;
         let data = managed::read_private_control_file(&index_dir.join("serve.json"))?;
         Ok(serde_json::from_value(data)?)
     }

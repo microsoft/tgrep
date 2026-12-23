@@ -347,6 +347,59 @@ fn nonprivate_discovery_falls_back_without_contacting_the_listener() {
     );
 }
 
+/// `serve` resolves a linked index directory before publishing its record, so
+/// clients given the same linked path must still find that server.
+#[test]
+fn clients_discover_a_server_through_a_linked_index_directory() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let link = fixture.temp.path().join("linked-index");
+    link_directory(&fixture.index, &link);
+    let server = Server(
+        std::process::Command::new(env!("CARGO_BIN_EXE_tgrep"))
+            .arg("serve")
+            .arg(&fixture.root)
+            .arg("--index-path")
+            .arg(&link)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    rpc::wait_for_server(&fixture.index);
+    fixture.index = link.clone();
+
+    let output = fixture.query(&fixture.root, &["--files"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("(via server)"), "{stderr}");
+
+    let output = Command::cargo_bin("tgrep")
+        .unwrap()
+        .timeout(Duration::from_secs(30))
+        .arg("status")
+        .arg(&fixture.root)
+        .arg("--index-path")
+        .arg(&link)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Server status for"), "{output:?}");
+
+    drop(server);
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
 /// A server that died without removing `serve.json` leaves its port free for
 /// any other process. Its identity no longer answers there, so clients ignore
 /// the listener's replies and use the on-disk index instead.

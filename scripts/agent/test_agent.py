@@ -391,6 +391,21 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsNone(self.runtime.status())
             connect.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin extended ACLs")
+    def test_status_rejects_registration_with_extended_acl(self):
+        self.runtime.index.mkdir(parents=True)
+        marker = self.runtime.index / "serve.json"
+        marker.write_text(json.dumps({"pid": os.getpid(), "port": 12345, "instance": "test", "authorization": "a" * 32}))
+        marker.chmod(0o600)
+        with patch.object(runtime.socket, "create_connection", side_effect=OSError) as connect:
+            self.assertIsNone(self.runtime.status())
+            connect.assert_called_once()
+            connect.reset_mock()
+            subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(marker)], check=True)
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+            self.assertIsNone(self.runtime.status())
+            connect.assert_not_called()
+
     def test_status_requires_a_live_recorded_server(self):
         self.runtime.index.mkdir(parents=True)
         listener = socket.socket()

@@ -592,6 +592,10 @@ command-line order, as in ripgrep, including flags given after `search`:
   is included or excluded by that glob alone, and when any positive glob is
   given, a file matching none of them is excluded. `-t`/`-T` decide only the
   files that globs leave open, so `-t rust -g '*.txt'` searches `.txt` files.
+- A glob that contains a `/` is relative to the current directory, not to the
+  path being searched: `tgrep -g 'src/*.rs' foo src` searches `src/main.rs`.
+  For a path outside the current directory, start the glob with `**/`. A glob
+  without a `/` matches a name at any depth.
 
 Servers and shared daemons from releases that predate ordered filters cannot
 answer searches whose result depends on this order; those searches fall back

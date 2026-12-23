@@ -3652,6 +3652,111 @@ fn glob_multiple_patterns() {
         .stdout(predicate::str::contains("notes.txt").not());
 }
 
+/// ripgrep matches globs against the paths that it prints, so a glob with a
+/// `/` is relative to the current directory, whatever is searched.
+#[test]
+fn globs_are_relative_to_the_current_directory() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    for file in ["app/a.rs", "src/app/b.rs", "src/c.rs", "src/src/d.rs"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "needle\n").unwrap();
+    }
+    let absolute = root.join("src").to_str().unwrap().replace('\\', "/");
+    let below_absolute = format!("{absolute}/c.rs\n");
+
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        for (current_dir, globs, paths, expected) in [
+            (
+                "",
+                &["-g", "src/**"][..],
+                &["src"][..],
+                "src/app/b.rs\nsrc/c.rs\nsrc/src/d.rs\n",
+            ),
+            ("", &["-g", "src/*.rs"], &["./src"], "./src/c.rs\n"),
+            ("", &["-g", "/src/*.rs"], &["src/"], "src/c.rs\n"),
+            ("", &["--iglob", "SRC/*.RS"], &["src"], "src/c.rs\n"),
+            ("", &["-g", "src/*.rs"], &[&absolute], &below_absolute),
+            (
+                "",
+                &["-g", "!src/app/**"],
+                &["src"],
+                "src/c.rs\nsrc/src/d.rs\n",
+            ),
+            (
+                "",
+                &["-g", "{app,src/{app,src}}/*.rs", "-g", "!**/d.rs"],
+                &["app", "src"],
+                "app/a.rs\nsrc/app/b.rs\n",
+            ),
+            ("", &["-g", "app/**"], &["src"], ""),
+            ("src", &["-g", "app/**"], &[], "app/b.rs\n"),
+            ("src", &["-g", "app/**"], &["../app"], ""),
+            ("src", &["-g", "../app/**"], &[".."], "../app/a.rs\n"),
+            (
+                "src",
+                &["-g", "**/app/**"],
+                &[".."],
+                "../app/a.rs\n../src/app/b.rs\n",
+            ),
+        ] {
+            for mode in [&["-l", "needle"][..], &["--files"]] {
+                let output = tgrep()
+                    .current_dir(root.join(current_dir))
+                    .args(backend)
+                    .args(["--stats", "--sort", "path", "--path-separator", "/"])
+                    .args(globs)
+                    .args(mode)
+                    .args(paths)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    expected,
+                    "{globs:?} {mode:?} {paths:?} in {current_dir:?}, {marker}"
+                );
+                assert!(
+                    mode[0] == "--files"
+                        || String::from_utf8_lossy(&output.stderr).contains(marker)
+                );
+            }
+        }
+    });
+}
+
+/// A symlink is matched by its own name, not by that of its target. An absolute
+/// path below the current directory can use another name for that directory.
+#[cfg(unix)]
+#[test]
+fn globs_match_symlinks_as_typed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "needle\n").unwrap();
+    symlink("src", root.join("link")).unwrap();
+    symlink("root", dir.path().join("alias")).unwrap();
+    let alias = format!("{}/alias/link", dir.path().display());
+
+    for (glob, path, expected) in [
+        ("link/*.rs", "link", "link/a.rs\n"),
+        ("src/*.rs", "link", ""),
+        ("link/*.rs", &alias, &format!("{alias}/a.rs\n")),
+    ] {
+        let output = tgrep()
+            .current_dir(&root)
+            .args(["--no-index", "-l", "-g", glob, "needle", path])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{glob} {path}"
+        );
+    }
+}
+
 #[test]
 fn glob_no_matches() {
     let dir = setup_fixture();

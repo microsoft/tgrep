@@ -105,6 +105,127 @@ impl GlobFilter {
     }
 }
 
+/// Matches nothing below the search root. As with any other positive glob, the
+/// files that it does not match are excluded.
+const NO_FILE: &str = "/..";
+
+/// Rewrite globs for paths relative to the search root.
+///
+/// ripgrep matches a glob against the path that it prints: `-g 'src/*.rs'`
+/// selects `src/a.rs` in a search of `src`. Walks, indexes and servers filter
+/// paths relative to the search root, where the same glob is `/*.rs`. `names`
+/// are the directory names that lead to the search root, here `src`.
+pub fn below(names: &[String], globs: &[String], case_insensitive: bool) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(globs.to_vec());
+    }
+    // Report an invalid glob as it was typed.
+    GlobFilter::new(globs, &[], case_insensitive)?;
+    let mut rewritten = Vec::new();
+    for glob in globs {
+        // The parser ignores trailing blanks.
+        let glob = glob.replace('\\', "/");
+        let glob = glob.trim_end();
+        let (negation, pattern) = match glob.strip_prefix('!') {
+            Some(pattern) => ("!", pattern),
+            None => ("", glob),
+        };
+        // A final `/` restricts the glob to directories.
+        let (pattern, directory) = match pattern.strip_suffix('/') {
+            Some(pattern) => (pattern, "/"),
+            None => (pattern, ""),
+        };
+        // Without another `/`, a glob matches a name at any depth.
+        if !pattern.contains('/') || glob.starts_with('#') {
+            rewritten.push(glob.to_string());
+            continue;
+        }
+        let before = rewritten.len();
+        for pattern in expand_alternates(pattern.strip_prefix('/').unwrap_or(pattern)) {
+            for rest in after_names(names, &pattern, case_insensitive)? {
+                rewritten.push(format!("{negation}/{rest}{directory}"));
+            }
+        }
+        if rewritten.len() == before && negation.is_empty() {
+            rewritten.push(NO_FILE.to_string());
+        }
+    }
+    Ok(rewritten)
+}
+
+/// What is left of `pattern` to match below the directories in `names`. A `**`
+/// can match any number of them, which leaves more than one possibility.
+fn after_names(names: &[String], pattern: &str, case_insensitive: bool) -> Result<Vec<String>> {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let mut positions = std::collections::BTreeSet::from([0]);
+    for name in names {
+        let mut next = std::collections::BTreeSet::new();
+        for mut at in positions {
+            while parts.get(at) == Some(&"**") {
+                next.insert(at);
+                at += 1;
+            }
+            if let Some(part) = parts.get(at)
+                && globset::GlobBuilder::new(part)
+                    .literal_separator(true)
+                    .case_insensitive(case_insensitive)
+                    .build()?
+                    .compile_matcher()
+                    .is_match(name)
+            {
+                next.insert(at + 1);
+            }
+        }
+        positions = next;
+    }
+    Ok(positions
+        .into_iter()
+        .filter(|&at| at < parts.len())
+        .map(|at| parts[at..].join("/"))
+        .collect())
+}
+
+/// Expand the alternates that contain a `/`: `{a/b,c}/d` is `a/b/d` or `c/d`.
+fn expand_alternates(pattern: &str) -> Vec<String> {
+    let (mut depth, mut commas, mut has_slash, mut class) = (0, Vec::new(), false, None);
+    for (at, c) in pattern.char_indices() {
+        match c {
+            // A `]` that comes first belongs to the class.
+            ']' if class.is_some_and(|start| !matches!(&pattern[start..at], "[" | "[!" | "[^")) => {
+                class = None;
+            }
+            _ if class.is_some() => {}
+            '[' => class = Some(at),
+            '{' => {
+                if depth == 0 {
+                    (commas, has_slash) = (vec![at], false);
+                }
+                depth += 1;
+            }
+            ',' if depth == 1 => commas.push(at),
+            '/' if depth > 0 => has_slash = true,
+            '}' => {
+                depth -= 1;
+                if depth == 0 && has_slash {
+                    commas.push(at);
+                    return commas
+                        .windows(2)
+                        .map(|ends| &pattern[ends[0] + 1..ends[1]])
+                        // Like an empty alternate in any other glob.
+                        .filter(|alternate| !alternate.is_empty())
+                        .flat_map(|alternate| {
+                            let (start, end) = (&pattern[..commas[0]], &pattern[at + 1..]);
+                            expand_alternates(&format!("{start}{alternate}{end}"))
+                        })
+                        .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    vec![pattern.to_string()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +324,96 @@ mod tests {
         assert!(f.matches("src/foo.rs"));
         assert!(f.matches("src/foo.ts"));
         assert!(!f.matches("src/foo.css"));
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn globs_are_rewritten_for_the_search_root() {
+        for (names, glob, expected) in [
+            (&[][..], "src/*.rs", &["src/*.rs"][..]),
+            (&["src"], "src/*.rs", &["/*.rs"]),
+            (&["src"], "/src/app/", &["/app/"]),
+            (&["src"], "!src/app/**", &["!/app/**"]),
+            (&["src", "app"], "src/**", &["/**"]),
+            (&["src"], r"src\app\*.rs", &["/app/*.rs"]),
+            // A glob without a `/` matches a name at any depth.
+            (&["src"], "*.rs", &["*.rs"]),
+            (&["src"], "!target/", &["!target/"]),
+            (&["src"], "!target/ ", &["!target/"]),
+            // `**` can stop in front of the search root or go on below it.
+            (&["src"], "**/src/*.rs", &["/**/src/*.rs", "/*.rs"]),
+            (&["a", "b"], "a/**/c", &["/**/c"]),
+            // The names can be matched by wildcards, classes and alternates.
+            (&["src"], "s*/a.rs", &["/a.rs"]),
+            (&["src"], "[!a-r]rc/a.rs", &["/a.rs"]),
+            (&["src"], "{lib,src}/{a,b}.rs", &["/{a,b}.rs"]),
+            (
+                &["src"],
+                "{lib,src/{a,b/c}}/*.rs",
+                &["/a/*.rs", "/b/c/*.rs"],
+            ),
+            // An argument is matched as typed.
+            (&["..", "lib"], "../lib/*.rs", &["/*.rs"]),
+            (&["", "tmp", "lib"], "/tmp/lib/*.rs", &[NO_FILE]),
+            // Out of reach: such a glob still excludes everything else, while
+            // there is nothing left to exclude.
+            (&["src"], "lib/*.rs", &[NO_FILE]),
+            (&["src"], "!lib/*.rs", &[]),
+            (&["src"], "/src", &[NO_FILE]),
+        ] {
+            assert_eq!(
+                below(&strings(names), &strings(&[glob]), false).unwrap(),
+                strings(expected),
+                "{glob} below {names:?}"
+            );
+        }
+        let (names, glob) = (strings(&["src"]), strings(&["SRC/*.rs"]));
+        assert_eq!(below(&names, &glob, true).unwrap(), ["/*.rs"]);
+        assert_eq!(below(&names, &glob, false).unwrap(), [NO_FILE]);
+
+        let error = below(&names, &strings(&["src/[a"]), false).unwrap_err();
+        assert!(error.to_string().contains("src/[a"), "{error}");
+    }
+
+    #[test]
+    fn rewritten_globs_select_the_same_files() {
+        let names = ["a", "b"];
+        let parts = ["**", "a", "*b", "[!a]", "{a,b}", "{a/b,b}"];
+        let mut globs = Vec::new();
+        for first in parts {
+            for second in parts {
+                globs.push(format!("{first}/{second}"));
+                for third in parts {
+                    globs.push(format!("{first}/{second}/{third}"));
+                }
+            }
+        }
+        for glob in globs {
+            let typed = GlobFilter::new(std::slice::from_ref(&glob), &[], false).unwrap();
+            for first in names {
+                for second in names {
+                    let root = strings(&[first, second]);
+                    let globs = below(&root, std::slice::from_ref(&glob), false).unwrap();
+                    let rewritten = GlobFilter::new(&globs, &[], false).unwrap();
+                    for third in names {
+                        for file in [
+                            third.to_string(),
+                            format!("{third}/a"),
+                            format!("{third}/b/a"),
+                        ] {
+                            assert_eq!(
+                                typed.decide(&format!("{first}/{second}/{file}")),
+                                rewritten.decide(&file),
+                                "{glob} below {root:?}: {file}, {globs:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1177,6 +1177,7 @@ impl Cli {
             stats: self.stats || self.debug || self.trace,
             no_index: self.no_index,
             shared: self.shared,
+            // Rewritten for each path argument.
             glob: self.glob.clone(),
             iglob: self.iglob.clone(),
             glob_case_insensitive: self.glob_case_insensitive,
@@ -1552,7 +1553,7 @@ fn run_cli() {
             if cli.list_files {
                 let opts = cli.build_search_opts(String::new(), &resolved);
                 let paths = list_files_paths(&cli);
-                list_files(&paths, cli.index_path.as_deref(), &opts)
+                list_files(&cli, &paths, &opts)
             } else if cli.pattern.is_some() || !cli.pattern_sources.is_empty() {
                 let (pattern, paths) =
                     cli.split_pattern_and_paths(cli.pattern.as_ref(), &cli.paths);
@@ -1586,6 +1587,48 @@ struct SearchTarget {
 }
 
 impl SearchTarget {
+    /// The directory names in front of the files found under this argument, as
+    /// ripgrep matches globs against them: those of the argument as typed, but
+    /// without the current directory in front of an absolute path.
+    fn leading_names(&self) -> Vec<String> {
+        use std::path::Component;
+
+        let typed = std::path::Path::new(&self.typed);
+        let current = std::env::current_dir().unwrap_or_default();
+        let below_current = typed.strip_prefix(&current).ok().or_else(|| {
+            // The argument can use another name for the current directory, such
+            // as `/tmp/a` for `/private/tmp/a` on macOS.
+            let current = std::fs::canonicalize(&current).ok()?;
+            let parent = typed
+                .ancestors()
+                .take_while(|path| path.is_absolute())
+                .find(|path| std::fs::canonicalize(path).is_ok_and(|path| path == current))?;
+            typed.strip_prefix(parent).ok()
+        });
+
+        let mut names = Vec::new();
+        for part in below_current.unwrap_or(typed).components() {
+            match part {
+                Component::CurDir => {}
+                // Splitting `/a/b` at each `/` gives an empty name first.
+                Component::RootDir if names.is_empty() => names.push(String::new()),
+                Component::RootDir => {}
+                part => names.push(part.as_os_str().to_string_lossy().into_owned()),
+            }
+        }
+        names
+    }
+
+    /// Set the globs for a search of this argument.
+    fn apply_globs(&self, cli: &Cli, opts: &mut search::SearchOptions) -> anyhow::Result<()> {
+        if !(cli.glob.is_empty() && cli.iglob.is_empty()) {
+            let names = self.leading_names();
+            opts.glob = glob_filter::below(&names, &cli.glob, cli.glob_case_insensitive)?;
+            opts.iglob = glob_filter::below(&names, &cli.iglob, true)?;
+        }
+        Ok(())
+    }
+
     /// How paths found under this argument should be printed.
     fn display(&self) -> output::PathDisplay {
         if self.typed.is_empty() {
@@ -1633,11 +1676,7 @@ fn list_files_paths(cli: &Cli) -> Vec<String> {
     paths
 }
 
-fn list_files(
-    paths: &[String],
-    index_path: Option<&std::path::Path>,
-    opts: &search::SearchOptions,
-) -> anyhow::Result<()> {
+fn list_files(cli: &Cli, paths: &[String], opts: &search::SearchOptions) -> anyhow::Result<()> {
     let mut opts = opts.clone();
     for target in normalize_search_paths(paths) {
         if !target.path.exists() {
@@ -1645,7 +1684,8 @@ fn list_files(
             continue;
         }
         opts.path_display = target.display();
-        match search::list_files(&target.path, index_path, &opts) {
+        target.apply_globs(cli, &mut opts)?;
+        match search::list_files(&target.path, cli.index_path.as_deref(), &opts) {
             Err(error) if search::is_broken_pipe(&error) => break,
             result => result?,
         }
@@ -1702,7 +1742,10 @@ fn run_search(
             continue;
         }
         writer.set_path_display(target.display());
-        match search::run(&target.path, cli.index_path.as_deref(), &opts, &mut writer) {
+        let result = target.apply_globs(cli, &mut opts).and_then(|()| {
+            search::run(&target.path, cli.index_path.as_deref(), &opts, &mut writer)
+        });
+        match result {
             Ok(true) => {
                 had_matches = true;
                 if opts.quiet {

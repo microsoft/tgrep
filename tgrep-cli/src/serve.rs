@@ -303,12 +303,7 @@ fn valid_credential(expected: &Id, token: Option<&str>) -> bool {
 fn try_acquire_server_lock(index_dir: &Path) -> Result<File> {
     std::fs::create_dir_all(index_dir)?;
     let lock_path = index_dir.join("serve.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = tgrep_core::rooted::open_plain_file_rw(&lock_path)
         .with_context(|| format!("could not open index writer lock {}", lock_path.display()))?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
@@ -337,6 +332,10 @@ fn try_acquire_server_lock(index_dir: &Path) -> Result<File> {
 
 pub(crate) fn prepare_index_directory(root: &Path, index_dir: &Path) -> Result<(PathBuf, File)> {
     tgrep_core::managed::reject_unguarded(index_dir)?;
+    if let Ok(canonical) = std::fs::canonicalize(index_dir) {
+        tgrep_core::managed::reject_unguarded(&canonical)?;
+    }
+    tgrep_core::rooted::reject_linked_dir(root, index_dir)?;
     std::fs::create_dir_all(index_dir)?;
     let index_dir = std::fs::canonicalize(index_dir)?;
     tgrep_core::managed::reject_unguarded(&index_dir)?;
@@ -344,6 +343,9 @@ pub(crate) fn prepare_index_directory(root: &Path, index_dir: &Path) -> Result<(
         !root.starts_with(&index_dir),
         "index directory must not contain the source root"
     );
+    for name in staged_publish_order().chain(["serve.lock", "serve.json"]) {
+        tgrep_core::rooted::reject_linked_file(&index_dir.join(name))?;
+    }
     let lock_file = try_acquire_server_lock(&index_dir)?;
     index_cleanup::recover_pending(&index_dir)
         .context("recovering an interrupted index publication")?;
@@ -6785,9 +6787,9 @@ fn create_empty_index(index_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(index_dir)?;
     tgrep_core::meta::remove_file_evidence(index_dir)?;
     // Empty lookup.bin, index.bin, files.bin
-    std::fs::write(index_dir.join("lookup.bin"), b"")?;
-    std::fs::write(index_dir.join("index.bin"), b"")?;
-    std::fs::write(index_dir.join("files.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("lookup.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("index.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("files.bin"), b"")?;
     tgrep_core::path_index::remove_extra_paths(index_dir)?;
     let mut meta = IndexMeta::new("", 0, 0);
     meta.complete = false; // empty skeleton — not a complete index

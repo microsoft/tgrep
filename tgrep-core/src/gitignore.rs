@@ -876,7 +876,7 @@ pub fn in_git_repo(root: &Path) -> bool {
     root.ancestors().any(|dir| dir.join(".git").exists())
 }
 
-fn git_repo_root(root: &Path) -> Option<&Path> {
+pub(crate) fn git_repo_root(root: &Path) -> Option<&Path> {
     root.ancestors().find(|dir| dir.join(".git").exists())
 }
 

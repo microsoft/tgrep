@@ -944,6 +944,7 @@ fn build_index_impl(
         Some(d) => d.to_path_buf(),
         None => root.join(INDEX_DIR_NAME),
     };
+    crate::rooted::reject_linked_dir(&root, &index_dir).map_err(build_output_error)?;
     std::fs::create_dir_all(&index_dir).map_err(build_output_error)?;
     let storage_path = std::fs::canonicalize(&index_dir).map_err(build_output_error)?;
     if root.starts_with(&storage_path) {
@@ -1308,6 +1309,7 @@ pub fn build_index_for_files(
 ) -> Result<FileDeltaOutcome> {
     let input_root = root;
     let root = std::fs::canonicalize(root)?;
+    crate::rooted::reject_linked_dir(&root, index_dir).map_err(build_output_error)?;
     std::fs::create_dir_all(index_dir).map_err(build_output_error)?;
 
     let (sizes, charges) = batch_sizes_and_charges(files);
@@ -1442,10 +1444,12 @@ fn write_index_files<'a>(
     sorted_trigrams.sort_unstable();
 
     // Write index.bin — v2 posting entries with masks
-    let mut postings_file =
-        std::io::BufWriter::new(std::fs::File::create(index_dir.join("index.bin"))?);
-    let mut lookup_file =
-        std::io::BufWriter::new(std::fs::File::create(index_dir.join("lookup.bin"))?);
+    let mut postings_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &index_dir.join("index.bin"),
+    )?);
+    let mut lookup_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &index_dir.join("lookup.bin"),
+    )?);
     let mut lookup_scratch =
         Vec::with_capacity(LOOKUP_WRITE_CHUNK_ENTRIES * ondisk::LOOKUP_ENTRY_SIZE);
     let mut posting_scratch =
@@ -1501,10 +1505,12 @@ fn write_index_files_from_postings<'a>(
         path_count,
     )?;
 
-    let mut postings_file =
-        std::io::BufWriter::new(std::fs::File::create(index_dir.join("index.bin"))?);
-    let mut lookup_file =
-        std::io::BufWriter::new(std::fs::File::create(index_dir.join("lookup.bin"))?);
+    let mut postings_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &index_dir.join("index.bin"),
+    )?);
+    let mut lookup_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &index_dir.join("lookup.bin"),
+    )?);
     let mut lookup_scratch =
         Vec::with_capacity(LOOKUP_WRITE_CHUNK_ENTRIES * ondisk::LOOKUP_ENTRY_SIZE);
     let mut posting_scratch =
@@ -1649,7 +1655,9 @@ pub fn stage_file_table_upgrade(index_dir: &Path, staging_dir: &Path) -> Result<
         )?,
         0,
     )?;
-    let mut target = std::io::BufWriter::new(std::fs::File::create(staging_dir.join("files.bin"))?);
+    let mut target = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &staging_dir.join("files.bin"),
+    )?);
     ondisk::write_file_table_header(&mut target)?;
     std::io::copy(&mut source, &mut target)?;
     target.flush()?;
@@ -1742,10 +1750,12 @@ pub fn append_overlay_to_index(
     let mut overlay_trigrams: Vec<u32> = overlay_inverted.keys().copied().collect();
     overlay_trigrams.sort_unstable();
 
-    let mut postings_file =
-        std::io::BufWriter::new(std::fs::File::create(out_dir.join("index.bin"))?);
-    let mut lookup_file =
-        std::io::BufWriter::new(std::fs::File::create(out_dir.join("lookup.bin"))?);
+    let mut postings_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &out_dir.join("index.bin"),
+    )?);
+    let mut lookup_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &out_dir.join("lookup.bin"),
+    )?);
     let mut lookup_scratch =
         Vec::with_capacity(LOOKUP_WRITE_CHUNK_ENTRIES * ondisk::LOOKUP_ENTRY_SIZE);
     let mut posting_scratch =
@@ -1926,10 +1936,12 @@ pub fn merge_index_with_delta(
         total_files,
     )?;
 
-    let mut postings_file =
-        std::io::BufWriter::new(std::fs::File::create(out_dir.join("index.bin"))?);
-    let mut lookup_file =
-        std::io::BufWriter::new(std::fs::File::create(out_dir.join("lookup.bin"))?);
+    let mut postings_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &out_dir.join("index.bin"),
+    )?);
+    let mut lookup_file = std::io::BufWriter::new(crate::rooted::create_plain_file(
+        &out_dir.join("lookup.bin"),
+    )?);
     let mut lookup_scratch =
         Vec::with_capacity(LOOKUP_WRITE_CHUNK_ENTRIES * ondisk::LOOKUP_ENTRY_SIZE);
     let mut posting_scratch =

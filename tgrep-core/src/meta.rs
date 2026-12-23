@@ -63,7 +63,7 @@ impl IndexMeta {
         crate::managed::reject_unguarded(index_dir)?;
         let path = index_dir.join(META_FILENAME);
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        crate::rooted::write_plain_file(&path, json.as_bytes())?;
         Ok(())
     }
 
@@ -483,7 +483,7 @@ pub fn file_stamp(metadata: &std::fs::Metadata) -> FileStamp {
 pub fn write_filestamps(stamps: &HashMap<String, FileStamp>, index_dir: &Path) -> Result<()> {
     let path = index_dir.join(FILESTAMPS_FILENAME);
     let json = serde_json::to_string(stamps)?;
-    std::fs::write(path, json)?;
+    crate::rooted::write_plain_file(&path, json.as_bytes())?;
     Ok(())
 }
 
@@ -543,7 +543,7 @@ pub fn write_file_evidence(evidence: &FileEvidence, index_dir: &Path) -> Result<
             )
         })
         .collect();
-    std::fs::write(path, serde_json::to_string(&entries)?)?;
+    crate::rooted::write_plain_file(&path, serde_json::to_string(&entries)?.as_bytes())?;
     Ok(())
 }
 
@@ -578,7 +578,9 @@ pub fn read_file_evidence(index_dir: &Path) -> Result<FileEvidence> {
 
 /// Remove all persisted stamp and identity evidence for the active generation.
 pub fn remove_file_evidence(index_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(index_dir.join(FILESTAMPS_FILENAME)) {
+    let path = index_dir.join(FILESTAMPS_FILENAME);
+    crate::rooted::reject_linked_file(&path)?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),

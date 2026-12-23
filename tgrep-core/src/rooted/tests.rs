@@ -435,3 +435,72 @@ fn fifo_swap_before_final_open_is_nonblocking() {
     });
     assert_eq!(opened.unwrap_err().kind(), ErrorKind::InvalidInput);
 }
+
+#[test]
+fn index_directories_are_refused_only_through_links_inside_the_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let (repo, outside) = (base.join("repo"), base.join("outside"));
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir(repo.join("plain")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(repo.join("file"), "x").unwrap();
+    link_directory(&outside, &repo.join(".tgrep"));
+    link_directory(&outside, &base.join("alias"));
+    link_directory(&repo.join("plain"), &base.join("inward"));
+    link_directory(&repo.join(".tgrep"), &base.join("chain"));
+
+    let check = |root: &Path| {
+        for refused in [
+            "repo/.tgrep",
+            "repo/.tgrep/",
+            "repo/.tgrep/.",
+            "repo/.tgrep/nested",
+            "repo/src/../.tgrep",
+            "repo/missing/../.tgrep",
+            "chain",
+            "chain/nested",
+            "repo/file",
+        ] {
+            assert!(
+                reject_linked_dir(root, &base.join(refused)).is_err(),
+                "{refused} from {}",
+                root.display()
+            );
+        }
+        for allowed in [
+            "repo/plain/",
+            "repo/new/nested",
+            "outside/new",
+            "alias",
+            "alias/new",
+            "inward",
+        ] {
+            reject_linked_dir(root, &base.join(allowed))
+                .unwrap_or_else(|error| panic!("{allowed} from {}: {error}", root.display()));
+        }
+    };
+    check(&repo);
+    // A root below the repository's top still covers the whole checkout.
+    fs::create_dir(repo.join(".git")).unwrap();
+    check(&repo.join("src"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_index_directory_targets_resolve_like_the_filesystem() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("deep")).unwrap();
+    fs::create_dir(base.join("outside")).unwrap();
+    symlink(base.join("outside"), repo.join(".tgrep")).unwrap();
+    symlink("repo/deep", base.join("relative")).unwrap();
+    symlink("loop", base.join("loop")).unwrap();
+
+    // `..` leaves the link's target, not the directory that holds the link.
+    assert!(reject_linked_dir(&repo, &base.join("relative/../.tgrep")).is_err());
+    assert!(reject_linked_dir(&repo, &base.join("loop")).is_err());
+    reject_linked_dir(&repo, &base.join("relative/../deep")).unwrap();
+}

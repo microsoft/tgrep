@@ -34,6 +34,11 @@ with an unavailable or unrelated recorded root fall back to a filesystem scan.
 Explicit file arguments and `--no-index --follow` retain their normal scan
 semantics.
 
+`index` and `serve` write only to ordinary files in the index directory. They refuse
+linked index files, and an index directory reached through a symlink or junction
+inside the repository. Links outside the repository are followed. To keep the
+index elsewhere, pass its real location with `--index-path`.
+
 **Indexes can lag filesystem changes.** The server updates asynchronously;
 without a server, rerun `tgrep index .` after changes. Use `--no-index` when a
 search must read the current files. Queries scan during an initial build until

@@ -65,7 +65,7 @@ impl Output {
             Self::Legacy(path) => {
                 crate::managed::reject_unguarded(path)?;
                 std::fs::create_dir_all(path)?;
-                OutputFile::Legacy(File::create(path.join(name))?)
+                OutputFile::Legacy(crate::rooted::create_plain_file(&path.join(name))?)
             }
             Self::Managed { pin, permit } => OutputFile::Managed(ChargedWriter::new(
                 Arc::clone(pin),

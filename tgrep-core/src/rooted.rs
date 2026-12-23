@@ -491,6 +491,163 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Refuse an index directory reached through a link inside the repository.
+///
+/// Every existing component of `dir` is inspected, however the path is spelled.
+/// A link inside the repository enclosing `root` is part of the source tree, so
+/// it is refused. Links outside it are the caller's choice and are followed.
+pub fn reject_linked_dir(root: &Path, dir: &Path) -> io::Result<()> {
+    let root = fs::canonicalize(root)?;
+    let repository = crate::gitignore::git_repo_root(&root).unwrap_or(&root);
+    walk_index_dir(repository, &std::path::absolute(dir)?, &mut 0).map(drop)
+}
+
+fn walk_index_dir(repository: &Path, dir: &Path, links: &mut u32) -> io::Result<PathBuf> {
+    const MAX_LINKS: u32 = 40;
+    // Never contains a link, so popping it for `..` matches the filesystem.
+    let mut current = PathBuf::new();
+    for component in dir.components() {
+        let parent = current.clone();
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                current.push(component);
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                current.pop();
+                continue;
+            }
+            Component::Normal(name) => current.push(name),
+        }
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            // Keep going: a later `..` can climb back to an existing link.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() {
+            if is_within(&parent, repository)? {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing linked index directory inside the repository: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            *links += 1;
+            if *links > MAX_LINKS {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("too many links in index directory: {}", dir.display()),
+                ));
+            }
+            // Step through the target so a chain cannot hide a repository link.
+            current = match fs::read_link(&current) {
+                Ok(target) => walk_index_dir(repository, &parent.join(target), links)?,
+                Err(_) => fs::canonicalize(&current)?,
+            };
+        } else if !metadata.is_dir() {
+            return Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("index directory is not a directory: {}", current.display()),
+            ));
+        }
+    }
+    Ok(current)
+}
+
+fn is_within(dir: &Path, repository: &Path) -> io::Result<bool> {
+    let dir = fs::canonicalize(dir)?;
+    if dir.starts_with(repository) {
+        return Ok(true);
+    }
+    // Case-insensitive volumes and bind mounts can name one directory twice.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected = fs::metadata(repository)?;
+        for ancestor in dir.ancestors() {
+            let actual = fs::metadata(ancestor)?;
+            if (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse an existing link or non-regular file at an index output path.
+pub fn reject_linked_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => check_plain_file(path, &metadata),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_plain_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing linked index file: {}", path.display()),
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("not an ordinary index file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn open_plain_output(path: &Path, read: bool, truncate: bool) -> io::Result<File> {
+    reject_linked_file(path)?;
+    let mut options = File::options();
+    // Truncate only after the opened handle is known to be an ordinary file.
+    options.read(read).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Deduplicated and similar files are reparse points without being links;
+        // their filter driver must still handle the open.
+        if !fs::symlink_metadata(path).is_ok_and(|metadata| is_reparse(&metadata)) {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = options.open(path)?;
+    check_plain_file(path, &file.metadata()?)?;
+    if truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+/// Create or truncate an ordinary index output file without following links.
+pub fn create_plain_file(path: &Path) -> io::Result<File> {
+    open_plain_output(path, false, true)
+}
+
+/// Open or create an ordinary index control file for read/write without following links.
+pub fn open_plain_file_rw(path: &Path) -> io::Result<File> {
+    open_plain_output(path, true, false)
+}
+
+/// Write an ordinary index file without following links.
+pub fn write_plain_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = create_plain_file(path)?;
+    file.write_all(data)
+}
+
 #[cfg(windows)]
 fn open_windows(path: &Path, directory: bool) -> io::Result<File> {
     open_windows_observed(path, directory).map(|opened| opened.file)

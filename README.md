@@ -393,6 +393,11 @@ details to stderr:
 These tables describe search flags. Use `tgrep index --help` and
 `tgrep serve --help` for subcommand options.
 
+As in ripgrep, a flag may be given more than once, and the last of several
+flags that override each other wins: `-n -N`, `-H -I`, `-p --no-heading`,
+`-l -c`, `--sort path --sortr path`. An alias that sets some flags can thus be
+called with others.
+
 | Flag | Description |
 |------|-------------|
 | `-i, --ignore-case` | Case-insensitive matching (the last of `-i`, `-s` and `-S` wins) |

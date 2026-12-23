@@ -777,7 +777,7 @@ fn assert_return_count_parity(root: &Path, marker: &str) {
         vec!["--count-matches"],
         vec!["-c", "-o", "-C", "2"],
         vec!["-c", "--column", "-b", "--replace", "value"],
-        vec!["-c", "--json"],
+        vec!["--json", "-c"],
         vec!["-c", "-m", "1"],
         vec!["-c", "-m", "0"],
         vec!["-c", "-v"],

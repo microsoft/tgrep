@@ -29,6 +29,9 @@ pub fn builtin_types() -> &'static TypeMap {
     &BUILTIN_TYPES
 }
 
+/// The name that selects every defined type in `-t`/`-T`.
+const ALL_TYPES: &str = "all";
+
 /// One type-related flag, in command-line order.
 ///
 /// Like ripgrep, `--type-add` and `--type-clear` edit the definitions in the
@@ -40,9 +43,9 @@ pub enum TypeOp {
     Add(String),
     /// `--type-clear NAME`
     Clear(String),
-    /// `-t NAME`
+    /// `-t NAME`, where `all` stands for every type defined so far
     Select(String),
-    /// `-T NAME`
+    /// `-T NAME`, where `all` stands for every type defined so far
     Negate(String),
 }
 
@@ -66,11 +69,18 @@ impl TypeOp {
     }
 
     /// Whether [`TypeOp::from_unordered`] reproduces these ops exactly: no
-    /// clear follows an add and no `-t` follows a `-T`.
+    /// clear follows an add, no `-t` follows a `-T`, and no definition follows a
+    /// selection of `all`.
     pub fn is_unordered_equivalent(ops: &[TypeOp]) -> bool {
         let mut seen_add = false;
         let mut seen_negate = false;
+        let mut seen_all = false;
         for op in ops {
+            match op {
+                TypeOp::Add(_) | TypeOp::Clear(_) if seen_all => return false,
+                TypeOp::Select(name) | TypeOp::Negate(name) => seen_all |= name == ALL_TYPES,
+                _ => {}
+            }
             match op {
                 TypeOp::Add(_) => seen_add = true,
                 TypeOp::Clear(_) if seen_add => return false,
@@ -88,9 +98,7 @@ pub fn build_type_filter(ops: &[TypeOp]) -> Result<TypeFilter> {
     if ops.is_empty() {
         return Ok(TypeFilter::default());
     }
-    let mut defs = TypeDefs::builtin();
-    defs.apply(ops)?;
-    defs.build_selections(ops)
+    TypeDefs::builtin().apply(ops)
 }
 
 /// The type definitions in effect for one invocation: the built-ins plus any
@@ -138,6 +146,9 @@ impl TypeDefs {
         if name.contains(':') {
             bail!("invalid --type-add value `{spec}`: type name may not contain `:`");
         }
+        if name == ALL_TYPES {
+            bail!("invalid --type-add value `{spec}`: `{ALL_TYPES}` stands for every type");
+        }
         if let Some(list) = rest.strip_prefix("include:") {
             // `include:` copies the globs of other types *at the time the flag
             // is processed*, so ordering between --type-add flags matters, the
@@ -184,42 +195,53 @@ impl TypeDefs {
         }
     }
 
-    /// Apply the `--type-add`/`--type-clear` ops in order, ignoring selections.
-    pub fn apply(&mut self, ops: &[TypeOp]) -> Result<()> {
-        for op in ops {
-            match op {
-                TypeOp::Add(spec) => self.add(spec)?,
-                TypeOp::Clear(name) => self.clear(name),
-                TypeOp::Select(_) | TypeOp::Negate(_) => {}
-            }
-        }
-        Ok(())
-    }
-
     /// Compile `-t`/`-T` selections into a matcher, with every `-T` taking
     /// precedence over every `-t`.
     pub fn build_filter(&self, select: &[String], negate: &[String]) -> Result<TypeFilter> {
-        self.build_selections(&TypeOp::from_unordered(&[], &[], select, negate))
+        self.clone()
+            .apply(&TypeOp::from_unordered(&[], &[], select, negate))
     }
 
-    /// Compile the `-t`/`-T` ops in `ops` into a matcher, ignoring definition
-    /// ops. Fails on the first selection naming an undefined type.
-    pub fn build_selections(&self, ops: &[TypeOp]) -> Result<TypeFilter> {
-        let mut filter = TypeFilter::default();
+    /// Apply the `--type-add`/`--type-clear` ops in order and compile the
+    /// `-t`/`-T` ops against the resulting definitions. Fails on the first
+    /// selection naming an undefined type.
+    ///
+    /// [`ALL_TYPES`] selects the types defined at its position, as in ripgrep.
+    pub fn apply(&mut self, ops: &[TypeOp]) -> Result<TypeFilter> {
+        let mut selections = Vec::new();
         for op in ops {
             let (negated, name) = match op {
+                TypeOp::Add(spec) => {
+                    self.add(spec)?;
+                    continue;
+                }
+                TypeOp::Clear(name) => {
+                    self.clear(name);
+                    continue;
+                }
                 TypeOp::Select(name) => (false, name),
                 TypeOp::Negate(name) => (true, name),
-                TypeOp::Add(_) | TypeOp::Clear(_) => continue,
             };
-            let Some(globs) = self.map.get(name.as_str()) else {
-                bail!("unrecognized file type: {name}");
+            let names = if name == ALL_TYPES {
+                self.map.keys().cloned().collect()
+            } else {
+                vec![name.clone()]
             };
+            selections.push((negated, names));
+        }
+
+        let mut filter = TypeFilter::default();
+        for (negated, names) in selections {
             let mut builder = GlobSetBuilder::new();
-            for glob in globs {
-                // ripgrep matches type globs against the file name alone, so a
-                // `*` must not be allowed to cross a path separator.
-                builder.add(GlobBuilder::new(glob).literal_separator(true).build()?);
+            for name in &names {
+                let Some(globs) = self.map.get(name) else {
+                    bail!("unrecognized file type: {name}");
+                };
+                for glob in globs {
+                    // ripgrep matches type globs against the file name alone, so
+                    // a `*` must not be allowed to cross a path separator.
+                    builder.add(GlobBuilder::new(glob).literal_separator(true).build()?);
+                }
             }
             filter.selections.push((negated, builder.build()?));
             filter.has_selected |= !negated;
@@ -775,6 +797,37 @@ mod tests {
         assert!(f.matches("a.h"));
         assert!(f.matches("a.cpp"));
         assert!(!f.matches("a.c"));
+    }
+
+    #[test]
+    fn all_stands_for_the_types_defined_so_far() {
+        let op = |kind: fn(String) -> TypeOp, value: &str| kind(value.to_string());
+        let all = op(TypeOp::Select, "all");
+        let not_all = op(TypeOp::Negate, "all");
+        let add = op(TypeOp::Add, "zz:*.zz");
+
+        let f = op_filter(std::slice::from_ref(&all)).unwrap();
+        assert!(f.matches("src/a.rs"));
+        assert!(!f.matches("src/a.zz"));
+        let f = op_filter(std::slice::from_ref(&not_all)).unwrap();
+        assert!(!f.matches("src/a.rs"));
+        assert!(f.matches("src/a.zz"));
+
+        // A type defined later is not part of it.
+        let before = [add.clone(), not_all.clone()];
+        assert!(!op_filter(&before).unwrap().matches("a.zz"));
+        assert!(TypeOp::is_unordered_equivalent(&before));
+        let after = [not_all.clone(), add];
+        assert!(op_filter(&after).unwrap().matches("a.zz"));
+        assert!(!TypeOp::is_unordered_equivalent(&after));
+
+        // The last selection matching a file still wins.
+        let f = op_filter(&[not_all, op(TypeOp::Select, "rust")]).unwrap();
+        assert!(f.matches("a.rs"));
+        assert!(!f.matches("a.py"));
+
+        // So no type can have this name.
+        assert!(op_filter(&[op(TypeOp::Add, "all:*.zz")]).is_err());
     }
 
     #[test]

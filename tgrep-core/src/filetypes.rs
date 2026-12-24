@@ -227,7 +227,10 @@ impl TypeDefs {
             } else {
                 vec![name.clone()]
             };
-            selections.push((negated, names));
+            // `all` selects nothing once every type is cleared.
+            if !names.is_empty() {
+                selections.push((negated, names));
+            }
         }
 
         let mut filter = TypeFilter::default();
@@ -825,6 +828,19 @@ mod tests {
         let f = op_filter(&[not_all, op(TypeOp::Select, "rust")]).unwrap();
         assert!(f.matches("a.rs"));
         assert!(!f.matches("a.py"));
+
+        // With every type cleared it selects nothing, so no file is filtered.
+        let mut ops: Vec<TypeOp> = builtin_types()
+            .keys()
+            .map(|name| TypeOp::Clear(name.to_string()))
+            .collect();
+        ops.push(all);
+        assert!(op_filter(&ops).unwrap().matches("a.rs"));
+        // A type added afterwards can still be selected.
+        ops.extend([op(TypeOp::Add, "zz:*.zz"), op(TypeOp::Select, "zz")]);
+        let f = op_filter(&ops).unwrap();
+        assert!(f.matches("a.zz"));
+        assert!(!f.matches("a.rs"));
 
         // So no type can have this name.
         assert!(op_filter(&[op(TypeOp::Add, "all:*.zz")]).is_err());

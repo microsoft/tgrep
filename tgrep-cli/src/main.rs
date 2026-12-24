@@ -1645,7 +1645,7 @@ fn run_cli() {
             if cli.list_files {
                 let opts = cli.build_search_opts(String::new(), &resolved);
                 let paths = list_files_paths(&cli);
-                list_files(&cli, &paths, &opts)
+                list_files(&cli, &paths, &opts).map(|listed| exit_with_status(listed, opts.quiet))
             } else if cli.pattern.is_some() || !cli.pattern_sources.is_empty() {
                 let (pattern, paths) =
                     cli.split_pattern_and_paths(cli.pattern.as_ref(), &cli.paths);
@@ -1782,8 +1782,10 @@ fn list_files_paths(cli: &Cli) -> Vec<String> {
     paths
 }
 
-fn list_files(cli: &Cli, paths: &[String], opts: &search::SearchOptions) -> anyhow::Result<()> {
+/// Returns whether any file was listed.
+fn list_files(cli: &Cli, paths: &[String], opts: &search::SearchOptions) -> anyhow::Result<bool> {
     let mut opts = opts.clone();
+    let mut listed = false;
     for target in normalize_search_paths(paths) {
         if !target.path.exists() {
             report_missing_path(&target.path, opts.no_messages);
@@ -1792,11 +1794,30 @@ fn list_files(cli: &Cli, paths: &[String], opts: &search::SearchOptions) -> anyh
         opts.path_display = target.display();
         target.apply_globs(cli, &mut opts)?;
         match search::list_files(&target.path, cli.index_path.as_deref(), &opts) {
-            Err(error) if search::is_broken_pipe(&error) => break,
-            result => result?,
+            // This path was writing its list, so it had files.
+            Err(error) if search::is_broken_pipe(&error) => {
+                listed = true;
+                break;
+            }
+            result => listed |= result?,
+        }
+        if listed && opts.quiet {
+            break;
         }
     }
-    Ok(())
+    Ok(listed)
+}
+
+/// Exit as ripgrep does: 0 if something was found without errors, 2 if
+/// anything was reported to stderr, otherwise 1. With `-q`, a find outweighs
+/// the errors.
+fn exit_with_status(found: bool, quiet: bool) -> ! {
+    let errored = ERRORED.load(std::sync::atomic::Ordering::SeqCst);
+    process::exit(match (found, errored) {
+        (true, errored) if quiet || !errored => 0,
+        (_, true) => 2,
+        (_, false) => 1,
+    })
 }
 
 /// ripgrep reports unreadable paths on stderr and finishes the remaining
@@ -1887,16 +1908,7 @@ fn run_search(
         return Err(error.into());
     }
 
-    // ripgrep's exit code: 0 on a match with no errors, 2 if anything was
-    // reported to stderr, otherwise 1 for "no matches".
-    let errored = ERRORED.load(std::sync::atomic::Ordering::SeqCst);
-    if had_matches && (opts.quiet || !errored) {
-        process::exit(0);
-    }
-    if errored {
-        process::exit(2);
-    }
-    process::exit(1);
+    exit_with_status(had_matches, opts.quiet)
 }
 
 #[cfg(test)]

@@ -437,12 +437,8 @@ fn parsed_output(fixture: &Fixture, mode: OutputMode, output: &Output) -> BTreeM
     paths
 }
 
-fn expected_exit(mode: OutputMode, expected: &BTreeMap<String, usize>) -> i32 {
-    if mode == OutputMode::Files || !expected.is_empty() {
-        0
-    } else {
-        1
-    }
+fn expected_exit(expected: &BTreeMap<String, usize>) -> i32 {
+    if expected.is_empty() { 1 } else { 0 }
 }
 
 fn assert_query(
@@ -459,7 +455,7 @@ fn assert_query(
         format!("{backend:?}, {mode:?}, scope={scope:?}, hidden={hidden}\n{output:?}");
     assert_eq!(
         output.status.code(),
-        Some(expected_exit(mode, &expected)),
+        Some(expected_exit(&expected)),
         "{diagnostics}"
     );
     assert!(backend.matches(mode, &output), "{diagnostics}");
@@ -685,7 +681,7 @@ fn wait_for_snapshot(fixture: &Fixture, server: &mut ServerGuard, corpus: &Corpu
                 let output = fixture.query("", NEEDLE, mode, hidden, false);
                 let actual = parsed_output(fixture, mode, &output);
                 let expected = corpus.expected("", hidden, mode);
-                if output.status.code() != Some(expected_exit(mode, &expected))
+                if output.status.code() != Some(expected_exit(&expected))
                     || !Backend::Server.matches(mode, &output)
                     || actual != expected
                 {
@@ -731,7 +727,7 @@ fn wait_for_pattern(
     loop {
         server.assert_running();
         let output = fixture.query("", pattern, mode, true, false);
-        if output.status.code() == Some(expected_exit(mode, &expected))
+        if output.status.code() == Some(expected_exit(&expected))
             && Backend::Server.matches(mode, &output)
             && parsed_output(fixture, mode, &output) == expected
         {
@@ -797,7 +793,7 @@ fn positive_globs_filter_local_and_server_indexed_corpora() {
                         format!("{backend:?}, {mode:?}, {args:?}, hidden={hidden}\n{output:?}");
                     assert_eq!(
                         output.status.code(),
-                        Some(expected_exit(mode, &expected)),
+                        Some(expected_exit(&expected)),
                         "{diagnostic}"
                     );
                     assert!(backend.matches(mode, &output), "{diagnostic}");
@@ -827,7 +823,7 @@ fn positive_globs_filter_local_and_server_indexed_corpora() {
                     let diagnostic = format!("{backend:?}, {mode:?}, {args:?}\n{output:?}");
                     assert_eq!(
                         output.status.code(),
-                        Some(expected_exit(mode, &expected)),
+                        Some(expected_exit(&expected)),
                         "{diagnostic}"
                     );
                     assert!(expected_backend.matches(mode, &output), "{diagnostic}");

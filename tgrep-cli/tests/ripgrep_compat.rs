@@ -1113,14 +1113,13 @@ fn assert_selected_files(
         .code(if expected.is_empty() { 1 } else { 0 })
         .stdout(expected.to_string())
         .stderr(predicate::str::contains(marker));
-    // An empty `--files` listing exits 0, unlike ripgrep, so only the listing
-    // is compared.
     tgrep()
         .args(backend)
         .args(["--sort", "path", "--files"])
         .args(flags)
         .arg(root)
         .assert()
+        .code(if expected.is_empty() { 1 } else { 0 })
         .stdout(expected.to_string());
 }
 
@@ -3658,6 +3657,73 @@ fn files_mode_accepts_single_file_path() {
         .success()
         .stdout(predicate::str::contains("hello.rs"))
         .stdout(predicate::str::contains("lib.rs").not());
+}
+
+/// `--files` exits like a search: 0 if it listed something, 1 if not, and 2
+/// after an error, which `-q` outweighs with a find. ripgrep does the same.
+#[test]
+fn files_mode_sets_the_exit_code() {
+    let (dir, root, rs, _) = type_fixture();
+    fs::create_dir(root.join("empty")).unwrap();
+    let path = |name: &str| root.join(name).display().to_string();
+    let (all, file, empty, missing) = (path(""), path("a.rs"), path("empty"), path("missing"));
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, _| {
+        for (args, code, stdout) in [
+            (vec!["-t", "rust", all.as_str()], 0, rs.as_str()),
+            (vec![file.as_str()], 0, rs.as_str()),
+            (vec!["-t", "py", all.as_str()], 1, ""),
+            (vec!["-g", "*.none", all.as_str()], 1, ""),
+            (vec![empty.as_str()], 1, ""),
+            (vec![missing.as_str()], 2, ""),
+            (vec!["--no-messages", missing.as_str()], 2, ""),
+            (vec![file.as_str(), missing.as_str()], 2, rs.as_str()),
+            (vec![empty.as_str(), missing.as_str()], 2, ""),
+            // `-q` prints nothing and only asks whether there are files.
+            (vec!["-q", all.as_str()], 0, ""),
+            (vec!["-q", file.as_str()], 0, ""),
+            (vec!["-q", empty.as_str()], 1, ""),
+            (vec!["-q", missing.as_str()], 2, ""),
+            (vec!["-q", missing.as_str(), file.as_str()], 0, ""),
+        ] {
+            tgrep()
+                .args(backend)
+                .args(["--color", "never", "--files"])
+                .args(&args)
+                .assert()
+                .code(code)
+                .stdout(stdout.to_string());
+        }
+    });
+}
+
+/// A listing that a scan could not complete exits 2, even if it is empty.
+#[cfg(unix)]
+#[test]
+fn files_mode_exits_2_for_an_incomplete_scan() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["some", "none"] {
+        fs::create_dir(root.join(name)).unwrap();
+        std::os::unix::fs::symlink("missing", root.join(name).join("broken")).unwrap();
+    }
+    fs::write(root.join("some/a.txt"), "").unwrap();
+    for (args, code, stdout) in [
+        (vec!["-L", "some"], 2, "some/a.txt\n"),
+        (vec!["-L", "none"], 2, ""),
+        (vec!["-L", "-q", "some"], 0, ""),
+        (vec!["-L", "-q", "none"], 2, ""),
+        // A link that is not followed is not an error.
+        (vec!["some"], 0, "some/a.txt\n"),
+        (vec!["none"], 1, ""),
+    ] {
+        tgrep()
+            .current_dir(root)
+            .args(["--no-index", "--color", "never", "--files"])
+            .args(&args)
+            .assert()
+            .code(code)
+            .stdout(stdout);
+    }
 }
 
 #[test]

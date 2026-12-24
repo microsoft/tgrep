@@ -643,12 +643,13 @@ fn shared_files_query(opts: &SearchOptions, scope: &str, filtered: bool) -> serd
     query
 }
 
-/// List files that would be searched (`--files` mode).
-pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) -> Result<()> {
+/// List files that would be searched (`--files` mode). Returns whether there
+/// were any; `-q` only asks for that.
+pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) -> Result<bool> {
     let start = Instant::now();
     let root = match std::fs::canonicalize(root) {
         Ok(root) => root,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
     let glob_filter = opts.glob_filter()?;
@@ -657,11 +658,13 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
     if root.is_file() {
         // As in ripgrep, a file named on the command line is listed even when
         // `-g`/`-t` would have skipped it during a directory walk.
-        let rel_path = explicit_file_display_path(&root);
-        let mut writer = OutputWriter::new(opts.make_output_config());
-        writer.write_file(&rel_path)?;
-        writer.flush()?;
-        return Ok(());
+        if !opts.quiet {
+            let rel_path = explicit_file_display_path(&root);
+            let mut writer = OutputWriter::new(opts.make_output_config());
+            writer.write_file(&rel_path)?;
+            writer.flush()?;
+        }
+        return Ok(true);
     }
 
     let index_dir = index_path
@@ -692,7 +695,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
         })();
         match result {
             Ok((index_root, scope, paths, backend)) => {
-                write_indexed_file_paths(
+                let listed = write_indexed_file_paths(
                     &index_root,
                     &root,
                     &scope,
@@ -705,7 +708,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
                 if opts.stats {
                     eprintln!("Filename search completed (via {backend})");
                 }
-                return Ok(());
+                return Ok(listed);
             }
             Err(error) => warn_shared_fallback(&error, opts),
         }
@@ -716,7 +719,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
             && let Some((index_root, scope)) = resolve_scope(&index_dir, &root)
             && let Ok(paths) = list_files_via_server(&info, &scope, opts)
         {
-            write_indexed_file_paths(
+            let listed = write_indexed_file_paths(
                 &index_root,
                 &root,
                 &scope,
@@ -732,13 +735,13 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
                     start.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            return Ok(());
+            return Ok(listed);
         }
 
         match load_indexed_file_paths(&index_dir) {
             Ok(Some((paths, visibility))) => {
                 if let Some((index_root, scope)) = resolve_scope(&index_dir, &root) {
-                    write_indexed_file_paths(
+                    let listed = write_indexed_file_paths(
                         &index_root,
                         &root,
                         &scope,
@@ -754,7 +757,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
                             start.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    return Ok(());
+                    return Ok(listed);
                 }
             }
             Ok(None) => {}
@@ -779,7 +782,11 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
         .files
         .iter()
         .map(|path| walker::display_relative(path.strip_prefix(&root).unwrap_or(path)));
-    write_indexed_file_paths(
+    // Set before writing, because a closed pipe ends the listing early.
+    if walk.skipped_error > 0 {
+        crate::ERRORED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let listed = write_indexed_file_paths(
         &root,
         &root,
         &IndexScope::Whole,
@@ -795,7 +802,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(())
+    Ok(listed)
 }
 
 /// Whether an existing index was built under traversal rules that can answer
@@ -877,6 +884,7 @@ fn load_indexed_file_paths(
 }
 
 /// Apply search-root scoping and CLI filters to index-root-relative paths.
+/// Returns whether any path was left.
 #[allow(clippy::too_many_arguments)]
 fn write_indexed_file_paths(
     index_root: &Path,
@@ -887,7 +895,7 @@ fn write_indexed_file_paths(
     glob_filter: &crate::glob_filter::GlobFilter,
     type_filter: &filetypes::TypeFilter,
     opts: &SearchOptions,
-) -> Result<()> {
+) -> Result<bool> {
     let mut seen = std::collections::HashSet::new();
     let mut paths: Vec<String> = paths
         .into_iter()
@@ -901,6 +909,9 @@ fn write_indexed_file_paths(
         .filter(|path| passes_filters(path, glob_filter, type_filter, true))
         .collect();
 
+    if opts.quiet || paths.is_empty() {
+        return Ok(!paths.is_empty());
+    }
     if let Some(sort) = opts.sort {
         sort.apply_indexed(&mut paths, index_root, scope, String::as_str)?;
     }
@@ -910,7 +921,7 @@ fn write_indexed_file_paths(
         writer.write_file(&path)?;
     }
     writer.flush()?;
-    Ok(())
+    Ok(true)
 }
 
 /// How long a client waits for a server's search or file-list answer.

@@ -178,6 +178,29 @@ pub enum PathDisplay {
     Exact(String),
 }
 
+impl PathDisplay {
+    /// The path printed for `file`, which is relative to the search argument.
+    pub fn render(&self, file: &str) -> String {
+        match self {
+            PathDisplay::Exact(path) => path.clone(),
+            PathDisplay::Prefix(prefix) => format!("{prefix}{}", native_separators(file)),
+            PathDisplay::Bare => native_separators(file),
+        }
+    }
+
+    /// The search argument itself, `.` if there was none.
+    pub fn root(&self) -> &str {
+        match self {
+            PathDisplay::Exact(path) => path,
+            PathDisplay::Prefix(prefix) => match prefix.trim_end_matches(std::path::is_separator) {
+                "" => prefix,
+                path => path,
+            },
+            PathDisplay::Bare => ".",
+        }
+    }
+}
+
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
@@ -390,6 +413,11 @@ impl OutputWriter {
         self.config.path_display = path_display;
     }
 
+    /// How paths under the current search argument are printed.
+    pub fn path_display(&self) -> &PathDisplay {
+        &self.config.path_display
+    }
+
     /// Record that a file of `bytes` length is about to be searched.
     pub fn note_bytes_searched(&mut self, bytes: u64) {
         self.set_file_bytes_searched(bytes);
@@ -547,11 +575,7 @@ impl OutputWriter {
     /// the argument survives verbatim — `rg foo ./src` prints `./src\lib.rs` on
     /// Windows — while everything appended to it uses the platform separator.
     fn display_path(&self, file: &str) -> String {
-        let joined = match &self.config.path_display {
-            PathDisplay::Exact(p) => p.clone(),
-            PathDisplay::Prefix(p) => format!("{p}{}", native_separators(file)),
-            PathDisplay::Bare => native_separators(file),
-        };
+        let joined = self.config.path_display.render(file);
         match &self.config.path_separator {
             Some(sep) => joined.replace(['/', '\\'], sep),
             None => joined,

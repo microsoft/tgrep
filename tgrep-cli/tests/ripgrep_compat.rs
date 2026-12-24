@@ -3691,6 +3691,14 @@ fn globs_are_relative_to_the_current_directory() {
                 "./src/./app/b.rs\n",
             ),
             ("", &["-g", "/src/*.rs"], &["src/"], "src/c.rs\n"),
+            (
+                "",
+                &["-g", "src//app/*.rs"],
+                &["src//app"],
+                "src//app/b.rs\n",
+            ),
+            ("", &["-g", "src//*.rs"], &["src//"], "src//c.rs\n"),
+            ("", &["-g", "src/*.rs"], &["src//"], ""),
             ("", &["--iglob", "SRC/*.RS"], &["src"], "src/c.rs\n"),
             ("", &["-g", "src/*.rs"], &[&absolute], &below_absolute),
             (

@@ -95,12 +95,51 @@ pub struct WalkResult {
     pub visibility: crate::visibility::PathVisibility,
     pub skipped_binary: usize,
     pub skipped_error: usize,
+    /// Why each entry counted in `skipped_error` was skipped, in no particular
+    /// order.
+    pub errors: Vec<WalkError>,
     /// Files rejected only because they exceeded `WalkOptions::max_file_size`.
     ///
     /// Tracked separately from `skipped_binary` so callers can tell the user
     /// that a size limit — not file content — is why a path was not searched.
     /// A silently dropped oversize file is indistinguishable from "no match".
     pub skipped_too_large: usize,
+}
+
+/// An entry a walk could not read, such as a directory without permission or a
+/// followed symlink without a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkError {
+    /// The entry relative to the walk root, for display. Empty for the root.
+    pub path: Option<String>,
+    pub reason: String,
+}
+
+impl WalkError {
+    fn new(err: &ignore::Error, root: &Path) -> Self {
+        let relative = |path: &Path| display_relative(path.strip_prefix(root).unwrap_or(path));
+        match err {
+            ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+                Self::new(err, root)
+            }
+            ignore::Error::WithPath { path, err } => Self {
+                path: Some(relative(path)),
+                // The inner error can name the path again. Keep its reason only.
+                reason: match err.io_error() {
+                    Some(io) => io.to_string(),
+                    None => err.to_string(),
+                },
+            },
+            ignore::Error::Loop { child, .. } => Self {
+                path: Some(relative(child)),
+                reason: "file system loop, points to an ancestor".to_string(),
+            },
+            _ => Self {
+                path: None,
+                reason: err.to_string(),
+            },
+        }
+    }
 }
 
 impl WalkResult {
@@ -330,7 +369,7 @@ pub fn walk_dir_with_ignorecase(
     let visibility = std::sync::Mutex::new(crate::visibility::PathVisibility::default());
     let visibility_ignorecase = ignorecase.clone();
     let skipped_binary = std::sync::atomic::AtomicUsize::new(0);
-    let skipped_error = std::sync::atomic::AtomicUsize::new(0);
+    let errors = std::sync::Mutex::new(Vec::new());
     let skipped_too_large = std::sync::atomic::AtomicUsize::new(0);
     let exclude_dirs: std::sync::Arc<Vec<String>> = std::sync::Arc::new(opts.exclude_dirs.clone());
     let search_binary = opts.search_binary;
@@ -414,14 +453,14 @@ pub fn walk_dir_with_ignorecase(
         let ignore_files = &ignore_files;
         let visibility = &visibility;
         let skipped_binary = &skipped_binary;
-        let skipped_error = &skipped_error;
+        let errors = &errors;
         let skipped_too_large = &skipped_too_large;
         let walk_root = &root;
         Box::new(move |entry| {
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => {
-                    skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(err) => {
+                    errors.lock().unwrap().push(WalkError::new(&err, walk_root));
                     return ignore::WalkState::Continue;
                 }
             };
@@ -470,8 +509,13 @@ pub fn walk_dir_with_ignorecase(
                 match exceeds_size_limit(max_file_size, || entry.metadata().map(|meta| meta.len()))
                 {
                     Ok(too_large) => too_large,
-                    Err(_) => {
-                        skipped_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(err) => {
+                        errors.lock().unwrap().push(WalkError {
+                            path: Some(display_relative(
+                                path.strip_prefix(walk_root).unwrap_or(path),
+                            )),
+                            reason: err.to_string(),
+                        });
                         return ignore::WalkState::Continue;
                     }
                 };
@@ -511,6 +555,7 @@ pub fn walk_dir_with_ignorecase(
         None,
     )
     .expect("uncontrolled visibility has no work-budget failure");
+    let errors = errors.into_inner().unwrap();
     WalkResult {
         files: files.into_inner().unwrap(),
         listed_files: listed_files.into_inner().unwrap(),
@@ -518,7 +563,8 @@ pub fn walk_dir_with_ignorecase(
         ignore_files,
         visibility,
         skipped_binary: skipped_binary.into_inner(),
-        skipped_error: skipped_error.into_inner(),
+        skipped_error: errors.len(),
+        errors,
         skipped_too_large: skipped_too_large.into_inner(),
     }
 }

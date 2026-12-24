@@ -775,6 +775,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
         ..opts.walk_options()
     };
     let walk = walker::walk_dir(&root, &walk_opts);
+    report_walk_errors(&walk.errors, &opts.path_display, opts);
     let paths = walk
         .files
         .iter()
@@ -796,6 +797,29 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
         );
     }
     Ok(())
+}
+
+/// Report the entries a filesystem scan could not read. As in ripgrep they make
+/// the exit code 2, because the results do not cover them.
+fn report_walk_errors(
+    errors: &[walker::WalkError],
+    path_display: &crate::output::PathDisplay,
+    opts: &SearchOptions,
+) {
+    if errors.is_empty() {
+        return;
+    }
+    crate::ERRORED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if opts.no_messages {
+        return;
+    }
+    for error in errors {
+        match error.path.as_deref() {
+            Some("") => eprintln!("tgrep: {}: {}", path_display.root(), error.reason),
+            Some(path) => eprintln!("tgrep: {}: {}", path_display.render(path), error.reason),
+            None => eprintln!("tgrep: {}", error.reason),
+        }
+    }
 }
 
 /// Whether an existing index was built under traversal rules that can answer
@@ -2357,6 +2381,11 @@ fn index_storage_exclusions(index_dir: &Path) -> Result<Vec<PathBuf>> {
     match std::fs::canonicalize(index_dir) {
         Ok(path) => Ok(vec![path]),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        // An unreadable search root hides its index directory too. The walk
+        // reports the root.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Ok(vec![index_dir.to_path_buf()])
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -2380,8 +2409,18 @@ fn brute_force_search(
         // As in ripgrep, `-g`/`-t` only filter files found by a walk; a file
         // named on the command line is always searched.
         let rel_path = explicit_file_display_path(root);
-        if let Some(read) = read_text_lossy(root, opts.encoding, read_size_limit(opts, true))? {
-            had_matches = search_file(&read, &matcher, &rel_path, opts, writer, true)?;
+        match read_text_lossy(root, opts.encoding, read_size_limit(opts, true)) {
+            Ok(Some(read)) => {
+                had_matches = search_file(&read, &matcher, &rel_path, opts, writer, true)?;
+            }
+            Ok(None) => {}
+            // The other search paths are still searched.
+            Err(error) => {
+                crate::ERRORED.store(true, std::sync::atomic::Ordering::SeqCst);
+                if !opts.no_messages {
+                    eprintln!("tgrep: {}: {error}", writer.path_display().root());
+                }
+            }
         }
 
         if opts.stats {
@@ -2409,6 +2448,7 @@ fn brute_force_search(
             ..opts.walk_options()
         },
     );
+    report_walk_errors(&walk.errors, writer.path_display(), opts);
     if let Some(sort) = opts.sort {
         sort.apply(&mut walk.files);
     }

@@ -3720,6 +3720,104 @@ fn explicit_file_bypasses_glob_and_type_filters() {
 
 // ─── --glob / -g (multiple) ───────────────────────────────────────────
 
+/// A scan that could not read everything must not look complete. As in ripgrep,
+/// each such path is reported, the rest is searched, and the exit code is 2.
+#[cfg(unix)]
+#[test]
+fn scans_report_unreadable_paths() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["ok", "locked", "links"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("a.txt"), "needle\n").unwrap();
+    }
+    fs::write(root.join("locked.txt"), "needle\n").unwrap();
+    symlink("missing", root.join("links/broken")).unwrap();
+    symlink(".", root.join("links/loop")).unwrap();
+    let check = |args: &[&str], code: i32, stdout: &str, stderr: &[&str]| {
+        let output = tgrep()
+            .current_dir(root)
+            .args(["--no-index", "--color", "never", "--sort", "path"])
+            .args(args)
+            .assert()
+            .code(code)
+            .stdout(stdout.to_string())
+            .get_output()
+            .stderr
+            .clone();
+        let output = String::from_utf8(output).unwrap();
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort();
+        assert_eq!(lines.len(), stderr.len(), "{args:?}: {output}");
+        for (line, start) in lines.iter().zip(stderr) {
+            assert!(line.starts_with(start), "{args:?}: {output}");
+        }
+    };
+
+    let links = [
+        "tgrep: links/broken: No such file or directory",
+        "tgrep: links/loop: file system loop",
+    ];
+    check(
+        &["-L", "needle", "links"],
+        2,
+        "links/a.txt:needle\n",
+        &links,
+    );
+    check(&["-L", "nothing", "links"], 2, "", &links);
+    check(
+        &["-L", "needle", "./links/"],
+        2,
+        "./links/a.txt:needle\n",
+        &["tgrep: ./links/broken: ", "tgrep: ./links/loop: "],
+    );
+    check(
+        &["-L", "--no-messages", "needle", "links"],
+        2,
+        "links/a.txt:needle\n",
+        &[],
+    );
+    tgrep()
+        .current_dir(root)
+        .args(["--no-index", "--files", "-L", "links"])
+        .assert()
+        .stdout("links/a.txt\n")
+        .stderr(predicate::str::contains(links[0]).and(predicate::str::contains(links[1])));
+    check(&["-L", "-q", "needle", "links"], 0, "", &links);
+    // Links that are not followed are not read either.
+    check(&["needle", "links"], 0, "links/a.txt:needle\n", &[]);
+
+    let mode = |name: &str, mode| {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode("locked", 0o000);
+    mode("locked.txt", 0o000);
+    // Permissions do not stop root.
+    if fs::read_dir(root.join("locked")).is_err() {
+        check(
+            &["needle", "-g", "!/locked.txt"],
+            2,
+            "links/a.txt:needle\nok/a.txt:needle\n",
+            &["tgrep: locked: Permission denied"],
+        );
+        check(
+            &["needle", "locked", "ok"],
+            2,
+            "ok/a.txt:needle\n",
+            &["tgrep: locked: Permission denied"],
+        );
+        check(
+            &["needle", "locked.txt", "ok"],
+            2,
+            "ok/a.txt:needle\n",
+            &["tgrep: locked.txt: Permission denied"],
+        );
+    }
+    mode("locked", 0o755);
+}
+
 #[test]
 fn glob_single_pattern() {
     let dir = setup_fixture();

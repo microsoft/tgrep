@@ -115,6 +115,52 @@ fn path_arguments_are_used_verbatim() {
         .stdout(predicate::str::contains("fn spaced"));
 }
 
+/// As in ripgrep, an option takes the next argument as its value even when it
+/// starts with a dash, so `-e --foo` searches for `--foo`.
+#[test]
+fn option_values_may_start_with_a_dash() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "run --foo\nother\n1\n2\nend --\n").unwrap();
+    fs::write(root.join("-b.txt"), "--foo\n").unwrap();
+    fs::write(root.join("-list"), "--foo\n*.txt\n").unwrap();
+
+    for (args, expected) in [
+        (vec!["-e", "--foo", "a.txt"], "run --foo\n"),
+        (vec!["-e", "--", "a.txt"], "run --foo\nend --\n"),
+        (
+            vec!["-ie", "-FOO", "--regexp", "-x", "a.txt"],
+            "run --foo\n",
+        ),
+        (vec!["-F", "-f", "-list", "a.txt"], "run --foo\n"),
+        (vec!["other", "-r", "-x", "a.txt"], "-x\n"),
+        (vec!["-l", "foo", "-g", "-*"], "-b.txt\n-list\n"),
+        (vec!["-l", "foo", "--iglob", "-B*"], "-b.txt\n"),
+        (vec!["-l", "foo", "--ignore-file", "-list"], "-list\n"),
+        (
+            vec!["-A1", "--context-separator", "---", "run|end", "a.txt"],
+            "run --foo\nother\n---\nend --\n",
+        ),
+        (
+            vec!["-n", "--field-match-separator", "--", "end", "a.txt"],
+            "5--end --\n",
+        ),
+        (
+            vec!["-nA1", "--field-context-separator", "->", "2", "a.txt"],
+            "4:2\n5->end --\n",
+        ),
+    ] {
+        tgrep()
+            .current_dir(&root)
+            .args(["--no-index", "--no-heading", "--sort", "path"])
+            .args(&args)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
 #[test]
 fn missing_path_reports_error_and_exits_2() {
     let dir = setup_fixture();

@@ -327,7 +327,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNotNone(self.runtime.status())
         first = json.loads((self.runtime.index / "serve.json").read_text())
         self.assertTrue(self.runtime.ensure_server())
-        self.assertEqual(first, json.loads((self.runtime.index / "serve.json").read_text()))
+        self.assertTrue(first == json.loads((self.runtime.index / "serve.json").read_text()))
         result = self.runtime.search("search_code", {"pattern": "needle", "path": "src"})["structuredContent"]
         self.assertTrue(result["results"])
         (self.root / "new.txt").write_text("just_created_token")
@@ -365,14 +365,46 @@ class RuntimeTests(unittest.TestCase):
         from unittest.mock import MagicMock
         self.runtime.index.mkdir(parents=True)
         # A live pid is recorded so the reply shape, not the liveness check, is exercised.
-        (self.runtime.index / "serve.json").write_text(json.dumps({"pid": os.getpid(), "port": 12345}))
-        for response in ([], 5, None, {"result": {}}, {"jsonrpc": "2.0", "id": 1, "result": []},
-                         {"jsonrpc": "2.0", "id": 1, "result": {"num_files": "wrong"}}):
+        marker = self.runtime.index / "serve.json"
+        marker.write_text(json.dumps({"pid": os.getpid(), "port": 12345, "instance": "test", "authorization": "a" * 32}))
+        marker.chmod(0o600)
+        for response in ([], 5, None, {"result": {}}, {"jsonrpc": "2.0", "id": 1, "instance": "test", "result": []},
+                         {"jsonrpc": "2.0", "id": 1, "instance": "test", "result": {"num_files": "wrong"}},
+                         {"jsonrpc": "2.0", "id": 1, "instance": "other", "result": {"num_files": 1}}):
             with self.subTest(response=response):
                 connection = MagicMock()
                 connection.__enter__.return_value.makefile.return_value.__enter__.return_value.readline.return_value = json.dumps(response).encode()
                 with patch.object(runtime.socket, "create_connection", return_value=connection):
                     self.assertIsNone(self.runtime.status())
+                    connection.__enter__.return_value.sendall.assert_called_once()
+
+    def test_status_rejects_nonprivate_or_legacy_registration(self):
+        self.runtime.index.mkdir(parents=True)
+        marker = self.runtime.index / "serve.json"
+        record = {"pid": os.getpid(), "port": 12345, "instance": "test"}
+        with patch.object(runtime.socket, "create_connection") as connect:
+            marker.write_text(json.dumps(record))
+            marker.chmod(0o600)
+            self.assertIsNone(self.runtime.status())
+            marker.write_text(json.dumps(dict(record, authorization="a" * 32)))
+            marker.chmod(0o644)
+            self.assertIsNone(self.runtime.status())
+            connect.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin extended ACLs")
+    def test_status_rejects_registration_with_extended_acl(self):
+        self.runtime.index.mkdir(parents=True)
+        marker = self.runtime.index / "serve.json"
+        marker.write_text(json.dumps({"pid": os.getpid(), "port": 12345, "instance": "test", "authorization": "a" * 32}))
+        marker.chmod(0o600)
+        with patch.object(runtime.socket, "create_connection", side_effect=OSError) as connect:
+            self.assertIsNone(self.runtime.status())
+            connect.assert_called_once()
+            connect.reset_mock()
+            subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(marker)], check=True)
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+            self.assertIsNone(self.runtime.status())
+            connect.assert_not_called()
 
     def test_status_requires_a_live_recorded_server(self):
         self.runtime.index.mkdir(parents=True)
@@ -386,7 +418,9 @@ class RuntimeTests(unittest.TestCase):
                            {"port": listener.getsockname()[1]},
                            {"pid": 0, "port": listener.getsockname()[1]}):
                 with self.subTest(record=record):
-                    (self.runtime.index / "serve.json").write_text(json.dumps(record))
+                    marker = self.runtime.index / "serve.json"
+                    marker.write_text(json.dumps(dict(record, instance="test", authorization="a" * 32)))
+                    marker.chmod(0o600)
                     with patch.object(runtime.socket, "create_connection") as connect:
                         self.assertIsNone(self.runtime.status())
                         connect.assert_not_called()

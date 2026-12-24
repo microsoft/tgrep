@@ -2,7 +2,7 @@
 ///
 /// If a running server is detected (via serve.json), the search is delegated
 /// over TCP. Otherwise, the on-disk index is loaded directly.
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -712,7 +712,7 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
     }
 
     if !shared_selected && filename_index_compatible(opts) {
-        if let Ok(info) = ServerInfo::load(&index_dir)
+        if let Some(info) = ServerInfo::discover(&index_dir)
             && let Some((index_root, scope)) = resolve_scope(&index_dir, &root)
             && let Ok(paths) = list_files_via_server(&info, &scope, opts)
         {
@@ -921,18 +921,15 @@ fn list_files_via_server(
     scope: &IndexScope,
     opts: &SearchOptions,
 ) -> Result<Vec<String>> {
-    let mut stream = info.connect(SERVER_READ_TIMEOUT)?;
-    writeln!(
-        stream,
-        "{}",
-        serde_json::json!({
+    let stream = info.send_request(
+        &serde_json::json!({
             "jsonrpc": "2.0",
             "method": "files",
             "params": { "hidden": opts.hidden, "scope": scope.prefix() },
             "id": 1,
-        })
+        }),
+        SERVER_READ_TIMEOUT,
     )?;
-    stream.flush()?;
 
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -1089,7 +1086,7 @@ pub fn run(
         && !opts.effective_passthru()
         && !opts.files_without_match
         && !opts.include_zero
-        && let Ok(info) = ServerInfo::load(&index_dir)
+        && let Some(info) = ServerInfo::discover(&index_dir)
         && let Some((index_root, scope)) = resolve_scope(&index_dir, &root)
     {
         match search_via_server(&info, &root, &index_root, &scope, opts, ci, writer) {
@@ -1174,7 +1171,6 @@ fn search_via_server(
     ci: bool,
     writer: &mut OutputWriter,
 ) -> Result<bool> {
-    let mut stream = info.connect(SERVER_READ_TIMEOUT)?;
     let mut request = server_search_request(scope, opts, ci)?;
     if let Some(limit) = opts.server_max_results(writer.reported_lines()) {
         // Lets the server stop reading candidate files at the limit. One that
@@ -1189,8 +1185,7 @@ fn search_via_server(
         // printed as they arrive. One that predates the option replies once.
         request["params"]["stream"] = serde_json::json!(true);
     }
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
+    let stream = info.send_request(&request, SERVER_READ_TIMEOUT)?;
     // The reply is read on a thread of its own, so the server does not wait
     // for this process's output: whoever reads that output may pause (a
     // pager, a slow pipe), and the server would take a reply it cannot send

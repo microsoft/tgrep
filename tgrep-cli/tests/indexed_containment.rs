@@ -1,3 +1,5 @@
+pub mod rpc;
+
 use assert_cmd::Command;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -324,6 +326,80 @@ fn unix_backslash_names_never_take_another_files_index_key() {
     assert!(stdout.contains("a/b.txt"), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn nonprivate_discovery_falls_back_without_contacting_the_listener() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    rpc::publish_stub(&fixture.index, &listener, "stub");
+    let marker = fixture.index.join("serve.json");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = fixture.query(&fixture.root, &["-F", "--", "needle"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("needle kept"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsafe serve.json"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+/// `serve` resolves a linked index directory before publishing its record, so
+/// clients given the same linked path must still find that server.
+#[test]
+fn clients_discover_a_server_through_a_linked_index_directory() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let link = fixture.temp.path().join("linked-index");
+    link_directory(&fixture.index, &link);
+    let server = Server(
+        std::process::Command::new(env!("CARGO_BIN_EXE_tgrep"))
+            .arg("serve")
+            .arg(&fixture.root)
+            .arg("--index-path")
+            .arg(&link)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    rpc::wait_for_server(&fixture.index);
+    fixture.index = link.clone();
+
+    let output = fixture.query(&fixture.root, &["--files"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("(via server)"), "{stderr}");
+
+    let output = Command::cargo_bin("tgrep")
+        .unwrap()
+        .timeout(Duration::from_secs(30))
+        .arg("status")
+        .arg(&fixture.root)
+        .arg("--index-path")
+        .arg(&link)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Server status for"), "{output:?}");
+
+    drop(server);
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
 /// A server that died without removing `serve.json` leaves its port free for
 /// any other process. Its identity no longer answers there, so clients ignore
 /// the listener's replies and use the on-disk index instead.
@@ -336,16 +412,7 @@ fn a_listener_without_the_recorded_server_identity_is_not_trusted() {
     for reply_instance in [None, Some("someone-else")] {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        fs::write(
-            fixture.index.join("serve.json"),
-            serde_json::json!({
-                "pid": std::process::id(),
-                "port": listener.local_addr().unwrap().port(),
-                "instance": "recorded-server",
-            })
-            .to_string(),
-        )
-        .unwrap();
+        rpc::publish_stub(&fixture.index, &listener, "recorded-server");
         let output = std::thread::scope(|scope| {
             let impostor = scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -598,5 +665,215 @@ fn index_and_serve_reject_linked_staging_without_touching_external_files() {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
         assert_eq!(fs::read(fixture.index.join("meta.json")).unwrap(), before);
         assert!(!fixture.index.join("serve.json").exists());
+    }
+}
+
+fn try_link_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(1314) => false,
+            Err(error) => panic!("unexpected symlink_file error: {error}"),
+        }
+    }
+}
+
+#[test]
+fn index_and_serve_refuse_index_directories_linked_from_the_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(root.join("src.rs"), "fn linked_marker() {}\n").unwrap();
+    fs::write(outside.join("index.bin"), b"original index").unwrap();
+    fs::write(outside.join("meta.json"), b"original meta").unwrap();
+
+    link_directory(&outside, &root.join(".tgrep"));
+    link_directory(&outside, &root.join("cache"));
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+
+    for args in [
+        vec!["index", "."],
+        vec!["serve", ".", "--no-watch"],
+        vec!["index", ".", "--index-path", ".tgrep/"],
+        vec!["serve", ".", "--no-watch", "--index-path", ".tgrep/"],
+        vec!["index", ".", "--index-path", "cache/idx"],
+        vec!["index", "src", "--index-path", ".tgrep"],
+    ] {
+        let output = Command::cargo_bin("tgrep")
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .current_dir(&root)
+            .args(&args)
+            .output()
+            .unwrap();
+        let actual_index = fs::read(outside.join("index.bin")).unwrap();
+        assert!(
+            actual_index == b"original index",
+            "tgrep {args:?} changed the linked index.bin ({} bytes)",
+            actual_index.len()
+        );
+        let actual_meta = fs::read(outside.join("meta.json")).unwrap();
+        assert!(
+            actual_meta == b"original meta",
+            "tgrep {args:?} changed the linked meta.json ({} bytes)",
+            actual_meta.len()
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            2,
+            "tgrep {args:?} created files in the linked directory"
+        );
+        assert!(
+            !output.status.success(),
+            "tgrep {args:?} unexpectedly succeeded on linked .tgrep"
+        );
+    }
+
+    // Direct core builder API must also refuse a linked default .tgrep directory.
+    assert!(
+        builder::build_index(&root, None, true, false, &[]).is_err(),
+        "builder::build_index unexpectedly succeeded on linked .tgrep"
+    );
+    assert_eq!(
+        fs::read(outside.join("index.bin")).unwrap(),
+        b"original index"
+    );
+    assert_eq!(
+        fs::read(outside.join("meta.json")).unwrap(),
+        b"original meta"
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
+
+    for link in [".tgrep", "cache"] {
+        #[cfg(unix)]
+        fs::remove_file(root.join(link)).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(root.join(link)).unwrap();
+    }
+}
+
+#[test]
+fn index_and_serve_refuse_linked_index_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let probe_target = temp.path().join("probe.txt");
+    let probe_link = temp.path().join("probe.link");
+    fs::write(&probe_target, b"probe").unwrap();
+    if !try_link_file(&probe_target, &probe_link) {
+        return;
+    }
+    let _ = fs::remove_file(&probe_link);
+
+    for name in [
+        "meta.json",
+        "index.bin",
+        "lookup.bin",
+        "files.bin",
+        "files-extra.bin",
+        "filestamps.json",
+        "serve.lock",
+    ] {
+        let case = tempfile::tempdir().unwrap();
+        let root = case.path().join("repo");
+        let index_dir = root.join(".tgrep");
+        let outside = case.path().join("target.txt");
+        fs::create_dir_all(&index_dir).unwrap();
+        fs::write(root.join("code.rs"), "fn alpha_marker() {}\n").unwrap();
+        fs::write(root.join("asset.bin"), b"\0binary").unwrap();
+        fs::write(&outside, b"ORIGINAL_CONTENT").unwrap();
+        assert!(try_link_file(&outside, &index_dir.join(name)));
+
+        let output = Command::cargo_bin("tgrep")
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .current_dir(&root)
+            .args(["index", "."])
+            .output()
+            .unwrap();
+        let actual = fs::read(&outside).unwrap();
+        assert!(
+            actual == b"ORIGINAL_CONTENT",
+            "tgrep index changed the target of linked .tgrep/{name} ({} bytes)",
+            actual.len()
+        );
+        assert!(
+            !output.status.success(),
+            "tgrep index unexpectedly succeeded with symlinked .tgrep/{name}"
+        );
+
+        let serve_output = Command::cargo_bin("tgrep")
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .current_dir(&root)
+            .args(["serve", ".", "--no-watch"])
+            .output()
+            .unwrap();
+        let actual = fs::read(&outside).unwrap();
+        assert!(
+            actual == b"ORIGINAL_CONTENT",
+            "tgrep serve changed the target of linked .tgrep/{name} ({} bytes)",
+            actual.len()
+        );
+        assert!(
+            !serve_output.status.success(),
+            "tgrep serve unexpectedly succeeded with symlinked .tgrep/{name}"
+        );
+
+        if name != "serve.lock" {
+            let result = builder::build_index(&root, None, true, false, &[]);
+            let actual = fs::read(&outside).unwrap();
+            assert!(
+                actual == b"ORIGINAL_CONTENT",
+                "build_index changed the target of linked .tgrep/{name} ({} bytes)",
+                actual.len()
+            );
+            assert!(
+                result.is_err(),
+                "builder::build_index unexpectedly succeeded with symlinked .tgrep/{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn index_leaves_hard_linked_files_unchanged() {
+    // The stamp file is replaced rather than rewritten, so only it can succeed.
+    for (name, succeeds) in [
+        ("meta.json", false),
+        ("index.bin", false),
+        ("filestamps.json", true),
+    ] {
+        let case = tempfile::tempdir().unwrap();
+        let root = case.path().join("repo");
+        let index_dir = root.join(".tgrep");
+        let original = case.path().join("target.txt");
+        fs::create_dir_all(&index_dir).unwrap();
+        fs::write(root.join("code.rs"), "fn alpha_marker() {}\n").unwrap();
+        fs::write(&original, b"ORIGINAL_CONTENT").unwrap();
+        fs::hard_link(&original, index_dir.join(name)).unwrap();
+
+        let output = Command::cargo_bin("tgrep")
+            .unwrap()
+            .timeout(Duration::from_secs(30))
+            .current_dir(&root)
+            .args(["index", "."])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(fs::read(&original).unwrap(), b"ORIGINAL_CONTENT", "{name}");
+        assert_eq!(output.status.success(), succeeds, "{name}: {stderr}");
+        assert_eq!(
+            stderr.contains("hard-linked index file"),
+            !succeeds,
+            "{name}: {stderr}"
+        );
     }
 }

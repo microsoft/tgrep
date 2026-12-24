@@ -23,9 +23,9 @@
 //! The descriptor-count assertion is Linux-only; Android has the same selective
 //! registration design but is not exercised by this test target.
 
+pub mod rpc;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::thread;
@@ -57,18 +57,7 @@ impl Drop for ServerGuard {
     }
 }
 
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
-}
-
-fn search_matches(port: u16, pattern: &str) -> u64 {
+fn search_matches(endpoint: rpc::Endpoint, pattern: &str) -> u64 {
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "search",
@@ -76,7 +65,7 @@ fn search_matches(port: u16, pattern: &str) -> u64 {
         "params": { "pattern": pattern }
     })
     .to_string();
-    let response = send_request(port, &request).expect("search request failed");
+    let response = rpc::send_request(endpoint, &request).expect("search request failed");
     let value: serde_json::Value = serde_json::from_str(&response).expect("invalid JSON response");
     value
         .pointer("/result/num_matches")
@@ -84,10 +73,10 @@ fn search_matches(port: u16, pattern: &str) -> u64 {
         .unwrap_or_else(|| panic!("missing num_matches in response: {response}"))
 }
 
-fn wait_for_match(port: u16, pattern: &str, timeout: Duration) -> bool {
+fn wait_for_match(endpoint: rpc::Endpoint, pattern: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        if search_matches(port, pattern) > 0 {
+        if search_matches(endpoint, pattern) > 0 {
             return true;
         }
         if start.elapsed() > timeout {
@@ -103,10 +92,10 @@ fn wait_for_match(port: u16, pattern: &str, timeout: Duration) -> bool {
 /// assertions use — a second file appearing — only proves that some later event
 /// was processed, which on a backend that coalesces or reorders events (macOS)
 /// says nothing about the drop.
-fn wait_for_no_match(port: u16, pattern: &str, timeout: Duration) -> bool {
+fn wait_for_no_match(endpoint: rpc::Endpoint, pattern: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        if search_matches(port, pattern) == 0 {
+        if search_matches(endpoint, pattern) == 0 {
             return true;
         }
         if start.elapsed() > timeout {
@@ -125,29 +114,9 @@ fn git(root: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-/// Read `(pid, port)` once the server is accepting connections.
-fn wait_for_server(index_dir: &Path) -> (u32, u16) {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-            && let Some(pid) = info.get("pid").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{p}")).is_ok()
-        {
-            return (pid as u32, p as u16);
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn server_status(port: u16) -> serde_json::Value {
-    let response = send_request(port, r#"{"jsonrpc":"2.0","method":"status","id":1}"#).unwrap();
+fn server_status(endpoint: rpc::Endpoint) -> serde_json::Value {
+    let response =
+        rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":1}"#).unwrap();
     serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"].clone()
 }
 
@@ -174,10 +143,10 @@ fn assert_polling_server_refreshes(mode_args: &[&str]) {
         .spawn()
         .unwrap();
     let _server = ServerGuard { child };
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let status = server_status(port);
+        let status = server_status(endpoint);
         if status["indexing"] == false && status["last_reconcile_at"].is_u64() {
             assert_eq!(status["watch_mode_active"], "poll");
             assert_eq!(status["watcher_active"], false);
@@ -192,8 +161,8 @@ fn assert_polling_server_refreshes(mode_args: &[&str]) {
     }
     #[cfg(target_os = "linux")]
     assert_eq!(inotify_watch_count(_pid), 0);
-    assert_eq!(search_matches(port, "poll_original_marker"), 1);
-    assert_eq!(search_matches(port, "poll_unignored_marker"), 0);
+    assert_eq!(search_matches(endpoint, "poll_original_marker"), 1);
+    assert_eq!(search_matches(endpoint, "poll_unignored_marker"), 0);
 
     fs::write(root.join("src").join("old.txt"), "poll_modified_marker\n").unwrap();
     fs::create_dir_all(root.join("new").join("nested")).unwrap();
@@ -205,18 +174,18 @@ fn assert_polling_server_refreshes(mode_args: &[&str]) {
     // Repeated searches intentionally deny the native safety loop's quiet
     // period. They must not defer the polling cadence.
     assert!(wait_for_match(
-        port,
+        endpoint,
         "poll_modified_marker",
         Duration::from_secs(15)
     ));
     assert!(wait_for_match(
-        port,
+        endpoint,
         "poll_added_marker",
         Duration::from_secs(15)
     ));
     fs::write(root.join(".ignore"), "").unwrap();
     assert!(wait_for_match(
-        port,
+        endpoint,
         "poll_unignored_marker",
         Duration::from_secs(15)
     ));
@@ -240,11 +209,11 @@ fn assert_polling_server_refreshes(mode_args: &[&str]) {
     }
     // Disk evidence is published before the live reader and cache are swapped.
     assert!(
-        wait_for_no_match(port, "poll_added_marker", Duration::from_secs(15)),
+        wait_for_no_match(endpoint, "poll_added_marker", Duration::from_secs(15)),
         "poll did not publish the deletion to search results"
     );
-    assert_eq!(search_matches(port, "poll_modified_marker"), 1);
-    let status = server_status(port);
+    assert_eq!(search_matches(endpoint, "poll_modified_marker"), 1);
+    let status = server_status(endpoint);
     assert_eq!(status["watch_mode_active"], "poll");
     assert!(status["last_reconcile_error"].is_null());
     #[cfg(target_os = "linux")]
@@ -323,10 +292,10 @@ fn watcher_read_only_walks_do_not_overflow_the_queue() {
         .spawn()
         .unwrap();
     let _server = ServerGuard { child };
-    let (pid, port) = wait_for_server(&index_dir);
+    let (pid, endpoint) = rpc::wait_for_server(&index_dir);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let status = server_status(port);
+        let status = server_status(endpoint);
         if status["watcher_active"] == true
             && status["indexing"] == false
             && status["reconcile_running"] == false
@@ -343,7 +312,10 @@ fn watcher_read_only_walks_do_not_overflow_the_queue() {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(search_matches(port, "read_only_walk_marker"), DIRS as u64);
+    assert_eq!(
+        search_matches(endpoint, "read_only_walk_marker"),
+        DIRS as u64
+    );
 
     // Reproduce directory opens from stale checks and subscription recovery.
     // Each inotify watch sees opens on itself and on its children.
@@ -369,10 +341,10 @@ fn watcher_read_only_walks_do_not_overflow_the_queue() {
 
     fs::write(root.join("pkg0").join("source.txt"), "actual_edit_marker\n").unwrap();
     assert!(
-        wait_for_match(port, "actual_edit_marker", Duration::from_secs(15)),
+        wait_for_match(endpoint, "actual_edit_marker", Duration::from_secs(15)),
         "filtering read-only events must not suppress real edits"
     );
-    let status = server_status(port);
+    let status = server_status(endpoint);
     assert_eq!(status["watch_mode_active"], "native");
     assert_eq!(status["watcher_active"], true);
 }
@@ -429,13 +401,13 @@ fn watcher_does_not_subscribe_to_gitignored_directories() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (pid, port) = wait_for_server(&index_dir);
+    let (pid, endpoint) = rpc::wait_for_server(&index_dir);
 
     // Positive control, and a wait for the watcher to be live: subscriptions
     // are deferred until the ignore matcher is published, so counting before
     // that would pass for the wrong reason.
     assert!(
-        wait_for_match(port, "normal_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "normal_source_marker", Duration::from_secs(30)),
         "expected the seeded source files to be searchable"
     );
     fs::write(
@@ -444,7 +416,7 @@ fn watcher_does_not_subscribe_to_gitignored_directories() {
     )
     .unwrap();
     assert!(
-        wait_for_match(port, "watcher_added_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "watcher_added_marker", Duration::from_secs(30)),
         "watcher never indexed a newly created ordinary file, so the watch \
          count below would be meaningless"
     );
@@ -515,23 +487,23 @@ fn watcher_reconciles_forced_add_and_rm_cached_inside_an_ignored_tree() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     fs::write(
         root.join("src").join("watcher-ready.rs"),
         "fn ready() { let watcher_ready_marker = 3; }\n",
     )
     .unwrap();
     assert!(
-        wait_for_match(port, "watcher_ready_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "watcher_ready_marker", Duration::from_secs(30)),
         "watcher did not become ready"
     );
-    assert_eq!(search_matches(port, "forced_tracked_marker"), 0);
+    assert_eq!(search_matches(endpoint, "forced_tracked_marker"), 0);
 
     // Only .git/index changes: the file already exists under an unsubscribed
     // ignored directory, so no ordinary watcher event can rescue this.
     git(root, &["add", "-f", "--", "ignored/tracked.rs"]);
     assert!(
-        wait_for_match(port, "forced_tracked_marker", Duration::from_secs(60)),
+        wait_for_match(endpoint, "forced_tracked_marker", Duration::from_secs(60)),
         "git add -f did not restore the tracked file through reconciliation"
     );
 
@@ -547,7 +519,7 @@ fn watcher_reconciles_forced_add_and_rm_cached_inside_an_ignored_tree() {
         ],
     );
     assert!(
-        wait_for_no_match(port, "forced_tracked_marker", Duration::from_secs(60)),
+        wait_for_no_match(endpoint, "forced_tracked_marker", Duration::from_secs(60)),
         "git rm --cached did not prune stale indexed content"
     );
 }
@@ -598,9 +570,9 @@ fn watcher_indexes_files_in_directories_created_after_startup() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     assert!(
-        wait_for_match(port, "normal_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "normal_source_marker", Duration::from_secs(30)),
         "expected the seeded source file to be searchable"
     );
     thread::sleep(Duration::from_secs(2));
@@ -617,7 +589,7 @@ fn watcher_indexes_files_in_directories_created_after_startup() {
     .unwrap();
 
     assert!(
-        wait_for_match(port, "nested_new_dir_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "nested_new_dir_marker", Duration::from_secs(30)),
         "watcher never indexed a file created in a directory that did not \
          exist when the server started"
     );
@@ -628,7 +600,7 @@ fn watcher_indexes_files_in_directories_created_after_startup() {
     fs::write(ignored.join("out.txt"), "new_ignored_dir_marker\n").unwrap();
     thread::sleep(Duration::from_secs(3));
     assert_eq!(
-        search_matches(port, "new_ignored_dir_marker"),
+        search_matches(endpoint, "new_ignored_dir_marker"),
         0,
         "watcher indexed a file in a directory created under a gitignored path"
     );
@@ -682,9 +654,9 @@ fn watcher_honors_ignore_rules_inside_a_subtree_that_arrives_whole() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     assert!(
-        wait_for_match(port, "normal_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "normal_source_marker", Duration::from_secs(30)),
         "expected the seeded source file to be searchable"
     );
     thread::sleep(Duration::from_secs(2));
@@ -704,11 +676,15 @@ fn watcher_honors_ignore_rules_inside_a_subtree_that_arrives_whole() {
     fs::rename(&staging, root.join("vendor")).unwrap();
 
     assert!(
-        wait_for_match(port, "moved_subtree_keep_marker", Duration::from_secs(60)),
+        wait_for_match(
+            endpoint,
+            "moved_subtree_keep_marker",
+            Duration::from_secs(60)
+        ),
         "watcher never indexed the non-ignored file in a subtree that arrived whole"
     );
     assert_eq!(
-        search_matches(port, "moved_subtree_secret_marker"),
+        search_matches(endpoint, "moved_subtree_secret_marker"),
         0,
         "watcher indexed a file excluded by a .gitignore that arrived inside \
          the same subtree, so the subtree was indexed against stale rules"
@@ -769,9 +745,9 @@ fn watcher_rewatches_a_directory_that_is_removed_and_recreated() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     assert!(
-        wait_for_match(port, "pre_delete_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "pre_delete_marker", Duration::from_secs(30)),
         "expected the seeded file in src/gen to be searchable"
     );
     thread::sleep(Duration::from_secs(2));
@@ -792,7 +768,7 @@ fn watcher_rewatches_a_directory_that_is_removed_and_recreated() {
     .unwrap();
 
     assert!(
-        wait_for_match(port, "post_recreate_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "post_recreate_marker", Duration::from_secs(30)),
         "watcher never saw a file written to a directory that was removed and \
          recreated, so its subscription was not re-established"
     );
@@ -859,9 +835,9 @@ fn watcher_applies_the_same_file_eligibility_rules_as_the_walker() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     assert!(
-        wait_for_match(port, "seeded_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "seeded_source_marker", Duration::from_secs(30)),
         "expected the seeded file to be searchable"
     );
 
@@ -888,23 +864,23 @@ fn watcher_applies_the_same_file_eligibility_rules_as_the_walker() {
     .unwrap();
 
     assert!(
-        wait_for_match(port, "eligible_file_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "eligible_file_marker", Duration::from_secs(30)),
         "the eligible file written next to the rejected ones was never indexed, \
          so this test cannot say anything about the rejections"
     );
 
     assert_eq!(
-        search_matches(port, "binary_extension_marker"),
+        search_matches(endpoint, "binary_extension_marker"),
         0,
         "the watcher indexed a file whose extension the walker rejects"
     );
     assert_eq!(
-        search_matches(port, "oversized_file_marker"),
+        search_matches(endpoint, "oversized_file_marker"),
         0,
         "the watcher indexed a file larger than --max-filesize"
     );
     assert!(
-        wait_for_no_match(port, "outgrew_the_cap_marker", Duration::from_secs(30)),
+        wait_for_no_match(endpoint, "outgrew_the_cap_marker", Duration::from_secs(30)),
         "a file that grew past --max-filesize kept its indexed content"
     );
 }
@@ -960,13 +936,13 @@ fn watcher_does_not_index_through_symlinks() {
         .expect("failed to start tgrep serve");
     let _server = ServerGuard { child };
 
-    let (_pid, port) = wait_for_server(&index_dir);
+    let (_pid, endpoint) = rpc::wait_for_server(&index_dir);
     assert!(
-        wait_for_match(port, "seeded_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "seeded_source_marker", Duration::from_secs(30)),
         "expected the seeded file to be searchable"
     );
     assert_eq!(
-        search_matches(port, "replaced_by_symlink_marker"),
+        search_matches(endpoint, "replaced_by_symlink_marker"),
         1,
         "expected the file that is about to be replaced to start out indexed"
     );
@@ -982,17 +958,21 @@ fn watcher_does_not_index_through_symlinks() {
     .unwrap();
 
     assert!(
-        wait_for_match(port, "eligible_file_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "eligible_file_marker", Duration::from_secs(30)),
         "the eligible file written alongside the symlinks was never indexed, \
          so this test cannot say anything about the symlinks"
     );
 
     assert!(
-        wait_for_no_match(port, "replaced_by_symlink_marker", Duration::from_secs(30)),
+        wait_for_no_match(
+            endpoint,
+            "replaced_by_symlink_marker",
+            Duration::from_secs(30)
+        ),
         "a real file replaced by a symlink kept its old content in the index"
     );
     assert_eq!(
-        search_matches(port, "outside_root_marker"),
+        search_matches(endpoint, "outside_root_marker"),
         0,
         "the watcher followed a symlink and indexed content from outside the served root"
     );

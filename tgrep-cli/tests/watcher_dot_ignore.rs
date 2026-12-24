@@ -16,9 +16,9 @@
 //! only apply inside a repository, but `.ignore` applies everywhere, so this
 //! also pins that distinction.
 
+pub mod rpc;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::thread;
@@ -41,18 +41,7 @@ impl Drop for ServerGuard {
     }
 }
 
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
-}
-
-fn search_matches(port: u16, pattern: &str) -> u64 {
+fn search_matches(endpoint: rpc::Endpoint, pattern: &str) -> u64 {
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "search",
@@ -60,7 +49,7 @@ fn search_matches(port: u16, pattern: &str) -> u64 {
         "params": { "pattern": pattern }
     })
     .to_string();
-    let response = send_request(port, &request).expect("search request failed");
+    let response = rpc::send_request(endpoint, &request).expect("search request failed");
     let value: serde_json::Value = serde_json::from_str(&response).expect("invalid JSON response");
     value
         .pointer("/result/num_matches")
@@ -68,30 +57,11 @@ fn search_matches(port: u16, pattern: &str) -> u64 {
         .unwrap_or_else(|| panic!("missing num_matches in response: {response}"))
 }
 
-fn wait_for_port(index_dir: &Path) -> u16 {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{p}")).is_ok()
-        {
-            return p as u16;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Poll until `pattern` is searchable, returning whether it ever showed up.
-fn wait_for_match(port: u16, pattern: &str, timeout: Duration) -> bool {
+fn wait_for_match(endpoint: rpc::Endpoint, pattern: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        if search_matches(port, pattern) > 0 {
+        if search_matches(endpoint, pattern) > 0 {
             return true;
         }
         if start.elapsed() > timeout {
@@ -102,10 +72,10 @@ fn wait_for_match(port: u16, pattern: &str, timeout: Duration) -> bool {
 }
 
 /// Poll until `pattern` stops being searchable, returning whether it went away.
-fn wait_for_no_match(port: u16, pattern: &str, timeout: Duration) -> bool {
+fn wait_for_no_match(endpoint: rpc::Endpoint, pattern: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        if search_matches(port, pattern) == 0 {
+        if search_matches(endpoint, pattern) == 0 {
             return true;
         }
         if start.elapsed() > timeout {
@@ -162,13 +132,13 @@ fn watcher_honors_dot_ignore_and_still_indexes_new_files() {
     build_index(root, &index_dir);
     let _server = spawn_server(root, &index_dir);
 
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     // Positive control on the seeded index, and a wait for the watcher to be
     // live: the matcher is published on a background thread, and until it is
     // the watcher drops events rather than risk indexing ignored paths.
     assert!(
-        wait_for_match(port, "normal_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "normal_source_marker", Duration::from_secs(30)),
         "expected the seeded source file to be searchable"
     );
     thread::sleep(Duration::from_secs(2));
@@ -187,12 +157,12 @@ fn watcher_honors_dot_ignore_and_still_indexes_new_files() {
     // The ordinary file proves the watcher is actually delivering events to
     // the indexing worker, so the ignored-file assertion below means something.
     assert!(
-        wait_for_match(port, "watcher_added_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "watcher_added_marker", Duration::from_secs(30)),
         "watcher never indexed a newly created ordinary file"
     );
 
     assert_eq!(
-        search_matches(port, "dot_ignored_leak_marker"),
+        search_matches(endpoint, "dot_ignored_leak_marker"),
         0,
         "watcher indexed a file under a directory excluded by .ignore"
     );
@@ -236,17 +206,21 @@ fn late_dot_ignore_refreshes_the_watchers_ignore_rules() {
     build_index(root, &index_dir);
     let _server = spawn_server(root, &index_dir);
 
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     assert!(
-        wait_for_match(port, "normal_source_marker", Duration::from_secs(30)),
+        wait_for_match(endpoint, "normal_source_marker", Duration::from_secs(30)),
         "expected the seeded source file to be searchable"
     );
     // Positive control: with no `.ignore` yet, the seeded file under `secret/`
     // is legitimately indexed. Without this the assertion below could pass
     // simply because the file was never indexed in the first place.
     assert!(
-        wait_for_match(port, "late_ignored_leak_marker", Duration::from_secs(30)),
+        wait_for_match(
+            endpoint,
+            "late_ignored_leak_marker",
+            Duration::from_secs(30)
+        ),
         "expected the file under secret/ to be indexed before any .ignore exists"
     );
     thread::sleep(Duration::from_secs(2));
@@ -254,14 +228,18 @@ fn late_dot_ignore_refreshes_the_watchers_ignore_rules() {
     fs::write(root.join(".ignore"), "secret/\n").unwrap();
 
     assert!(
-        wait_for_no_match(port, "late_ignored_leak_marker", Duration::from_secs(60)),
+        wait_for_no_match(
+            endpoint,
+            "late_ignored_leak_marker",
+            Duration::from_secs(60)
+        ),
         "a .ignore written while the server was live never refreshed the ignore \
          rules; content under the newly excluded directory is still searchable"
     );
 
     // The refresh must not take the rest of the index with it.
     assert!(
-        search_matches(port, "normal_source_marker") > 0,
+        search_matches(endpoint, "normal_source_marker") > 0,
         "the ignore-rules refresh dropped a file that is not ignored"
     );
 }

@@ -4,6 +4,8 @@
 //! The `indexed_*` tests at the bottom build a trigram index first and verify
 //! that the same search flags produce correct results through the index path.
 
+pub mod rpc;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
@@ -57,17 +59,6 @@ fn fixture_path(dir: &TempDir) -> String {
 
 fn tgrep() -> Command {
     Command::cargo_bin("tgrep").unwrap()
-}
-
-fn send_rpc_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
 }
 
 // ─── Multiple and normalized path arguments ───────────────────────────
@@ -2239,7 +2230,7 @@ fn indexed_server_returns_candidate_stats_only_when_requested() {
     let _server = start_passthru_server(&root, &index_dir);
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(index_dir.join("serve.json")).unwrap()).unwrap();
-    let port = info["port"].as_u64().unwrap() as u16;
+    let endpoint = rpc::Endpoint::from_info(&info);
     for stats in [false, true] {
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2247,7 +2238,7 @@ fn indexed_server_returns_candidate_stats_only_when_requested() {
             "params": { "pattern": "(?i)hello", "stats": stats },
             "id": 1,
         });
-        let response = send_rpc_request(port, &request.to_string()).unwrap();
+        let response = rpc::send_request(endpoint, &request.to_string()).unwrap();
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert!(response.get("error").is_none(), "{response}");
         let result = &response["result"];
@@ -2449,11 +2440,11 @@ fn indexed_hidden_legacy_and_partial_coverage_scan_until_server_upgrade() {
     let server = start_passthru_server(&root, &index);
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(index.join("serve.json")).unwrap()).unwrap();
-    let port = info["port"].as_u64().unwrap() as u16;
+    let endpoint = rpc::Endpoint::from_info(&info);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let response =
-            send_rpc_request(port, r#"{"jsonrpc":"2.0","method":"status","id":0}"#).unwrap();
+            rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":0}"#).unwrap();
         let status: serde_json::Value = serde_json::from_str(&response).unwrap();
         if status["result"]["hidden_complete"] == true {
             break;
@@ -2599,7 +2590,7 @@ fn stats_files_only_server_rpc_returns_one_marker_per_file() {
     let _server = start_passthru_server(&root, &index_dir);
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(index_dir.join("serve.json")).unwrap()).unwrap();
-    let port = info["port"].as_u64().unwrap() as u16;
+    let endpoint = rpc::Endpoint::from_info(&info);
     for (limit, matches, lines) in [(None, 8192, 4096), (Some(1), 2, 1), (Some(0), 0, 0)] {
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2613,7 +2604,7 @@ fn stats_files_only_server_rpc_returns_one_marker_per_file() {
             },
             "id": 1,
         });
-        let response = send_rpc_request(port, &request.to_string()).unwrap();
+        let response = rpc::send_request(endpoint, &request.to_string()).unwrap();
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert!(response.get("error").is_none(), "{response}");
         let result = &response["result"];
@@ -2903,7 +2894,7 @@ fn server_count_matches_returns_totals_without_stats() {
     let _server = start_passthru_server(&root, &index_dir);
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(index_dir.join("serve.json")).unwrap()).unwrap();
-    let port = info["port"].as_u64().unwrap() as u16;
+    let endpoint = rpc::Endpoint::from_info(&info);
     for stats in [false, true] {
         for count_field in [None, Some("count"), Some("count_matches")] {
             let mut request = serde_json::json!({
@@ -2917,7 +2908,7 @@ fn server_count_matches_returns_totals_without_stats() {
                 request["params"][field] = serde_json::json!(true);
             }
             let response: serde_json::Value =
-                serde_json::from_str(&send_rpc_request(port, &request.to_string()).unwrap())
+                serde_json::from_str(&rpc::send_request(endpoint, &request.to_string()).unwrap())
                     .unwrap();
             assert!(response.get("error").is_none(), "{response}");
             let result = &response["result"];
@@ -2972,7 +2963,7 @@ fn server_count_matches_returns_totals_without_stats() {
                         "stats": stats, "detail": false,
                     },
                 });
-                let raw = send_rpc_request(port, &request.to_string()).unwrap();
+                let raw = rpc::send_request(endpoint, &request.to_string()).unwrap();
                 assert!(raw.len() < 4 * 1024, "count response: {} bytes", raw.len());
                 let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
                 assert!(response.get("error").is_none(), "{response}");
@@ -3003,7 +2994,7 @@ fn server_count_matches_returns_totals_without_stats() {
         "jsonrpc":"2.0","method":"search","id":1,
         "params":{"pattern":"a","glob":["count-heavy.txt"]},
     });
-    let raw = send_rpc_request(port, &legacy.to_string()).unwrap();
+    let raw = rpc::send_request(endpoint, &legacy.to_string()).unwrap();
     assert!(raw.len() > 40 * 1024);
     let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(response.get("error").is_none(), "{response}");
@@ -3084,12 +3075,7 @@ fn count_matches_rejects_old_or_incomplete_server_totals_before_output() {
         for stats in [false, true] {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
-            fs::write(
-                index_dir.join("serve.json"),
-                serde_json::json!({"pid":std::process::id(),"port":listener.local_addr().unwrap().port()})
-                    .to_string(),
-            )
-            .unwrap();
+            rpc::publish_stub(&index_dir, &listener, "stub");
             let output = std::thread::scope(|scope| {
                 let server = scope.spawn(|| {
                     let deadline = Instant::now() + Duration::from_secs(30);
@@ -3127,7 +3113,7 @@ fn count_matches_rejects_old_or_incomplete_server_totals_before_output() {
                     if let Some(metadata) = &metadata {
                         result["file_stats"] = metadata.clone();
                     }
-                    writeln!(stream, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"result":result})).unwrap();
+                    writeln!(stream, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"instance":"stub","result":result})).unwrap();
                 });
                 let mut cmd = tgrep();
                 cmd.timeout(Duration::from_secs(30))
@@ -3287,12 +3273,7 @@ fn ordered_filters_and_replacements_reject_servers_without_support() {
     ] {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        fs::write(
-            index_dir.join("serve.json"),
-            serde_json::json!({"pid":std::process::id(),"port":listener.local_addr().unwrap().port()})
-                .to_string(),
-        )
-        .unwrap();
+        rpc::publish_stub(&index_dir, &listener, "stub");
         let output = std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -3373,7 +3354,7 @@ fn ordered_filters_and_replacements_reject_servers_without_support() {
                 writeln!(
                     stream,
                     "{}",
-                    serde_json::json!({"jsonrpc":"2.0","id":1,"result":result})
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"instance":"stub","result":result})
                 )
                 .unwrap();
             });
@@ -4647,7 +4628,7 @@ fn serve_rebuilds_when_existing_index_is_corrupted() {
 
     let serve_json = index_dir.join("serve.json");
     let deadline = Instant::now() + Duration::from_secs(10);
-    let port = loop {
+    let endpoint = loop {
         if let Some(status) = server.try_wait().unwrap() {
             panic!("server exited before recovering corrupted index: {status}");
         }
@@ -4660,7 +4641,7 @@ fn serve_rebuilds_when_existing_index_is_corrupted() {
             && let Some(port) = info.get("port").and_then(|v| v.as_u64())
             && TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
         {
-            break port as u16;
+            break rpc::Endpoint::from_info(&info);
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -4671,7 +4652,7 @@ fn serve_rebuilds_when_existing_index_is_corrupted() {
             Instant::now() < deadline,
             "server did not finish rebuilding corrupted index"
         );
-        let response = send_rpc_request(port, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
+        let response = rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
             .expect("status request failed");
         let status: serde_json::Value =
             serde_json::from_str(&response).expect("invalid status JSON");
@@ -4692,7 +4673,7 @@ fn serve_rebuilds_when_existing_index_is_corrupted() {
         "params": { "pattern": "hello" }
     })
     .to_string();
-    let response = send_rpc_request(port, &search_request).expect("search request failed");
+    let response = rpc::send_request(endpoint, &search_request).expect("search request failed");
     let search: serde_json::Value = serde_json::from_str(&response).expect("invalid search JSON");
     assert!(
         search.get("error").is_none(),
@@ -6679,7 +6660,7 @@ fn start_passthru_server(root: &std::path::Path, index_dir: &std::path::Path) ->
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let serve_json = index_dir.join("serve.json");
-    let port = loop {
+    let endpoint = loop {
         if let Some(status) = child.try_wait().unwrap() {
             panic!("tgrep serve exited before becoming ready: {status}");
         }
@@ -6692,7 +6673,7 @@ fn start_passthru_server(root: &std::path::Path, index_dir: &std::path::Path) ->
             && let Some(port) = info.get("port").and_then(|v| v.as_u64())
             && TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
         {
-            break port as u16;
+            break rpc::Endpoint::from_info(&info);
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -6703,7 +6684,7 @@ fn start_passthru_server(root: &std::path::Path, index_dir: &std::path::Path) ->
             "tgrep serve did not finish indexing"
         );
         if let Ok(response) =
-            send_rpc_request(port, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
+            rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
             && let Ok(status) = serde_json::from_str::<serde_json::Value>(&response)
             && status.pointer("/result/indexing").and_then(|v| v.as_bool()) == Some(false)
         {

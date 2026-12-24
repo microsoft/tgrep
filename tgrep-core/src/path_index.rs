@@ -78,7 +78,9 @@ fn write_paths(
     visibility: Option<&FilenameVisibility>,
 ) -> Result<()> {
     std::fs::create_dir_all(index_dir)?;
-    let mut writer = BufWriter::new(std::fs::File::create(index_dir.join(EXTRA_PATHS_FILENAME))?);
+    let mut writer = BufWriter::new(crate::rooted::create_plain_file(
+        &index_dir.join(EXTRA_PATHS_FILENAME),
+    )?);
     writer.write_all(if visibility.is_some() {
         VISIBILITY_MAGIC
     } else {
@@ -188,7 +190,9 @@ pub fn read_filename_index(index_dir: &Path) -> Result<Option<FilenameIndex>> {
 
 /// Remove a previous sidecar before rebuilding in place.
 pub fn remove_extra_paths(index_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(index_dir.join(EXTRA_PATHS_FILENAME)) {
+    let path = index_dir.join(EXTRA_PATHS_FILENAME);
+    crate::rooted::reject_linked_file(&path)?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),

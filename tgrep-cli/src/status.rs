@@ -18,19 +18,17 @@ pub fn run(root: &Path, index_path: Option<&Path>) -> Result<()> {
 
     // Try connecting to a running server
     let server =
-        ServerInfo::load(&index_dir)
-            .ok()
-            .and_then(|info| match query_server_status(&info) {
-                Ok(status) => Some((info, status)),
-                Err(error) => {
-                    eprintln!(
-                        "warning: server on port {} did not answer ({error}); \
+        ServerInfo::discover(&index_dir).and_then(|info| match query_server_status(&info) {
+            Ok(status) => Some((info, status)),
+            Err(error) => {
+                eprintln!(
+                    "warning: server on port {} did not answer ({error}); \
                      showing on-disk index status",
-                        info.port
-                    );
-                    None
-                }
-            });
+                    info.port
+                );
+                None
+            }
+        });
     if let Some((info, status)) = server {
         println!("Server status for {}", root.display());
         println!("  PID:        {}", info.pid);
@@ -225,14 +223,12 @@ fn write_refresh_status(writer: &mut impl Write, status: &StatusResult) -> std::
 const STATUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn query_server_status(info: &ServerInfo) -> Result<StatusResult> {
-    let mut stream = info.connect(STATUS_READ_TIMEOUT)?;
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "status",
         "id": 1,
     });
-    writeln!(stream, "{}", request)?;
-    stream.flush()?;
+    let stream = info.send_request(&request, STATUS_READ_TIMEOUT)?;
 
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();

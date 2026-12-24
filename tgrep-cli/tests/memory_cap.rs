@@ -7,9 +7,9 @@
 //! file — including ones indexed in the very last batch, after several
 //! incremental flushes — is searchable.
 
+pub mod rpc;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ fn setup_fixture() -> TempDir {
 
 struct ServerGuard {
     child: Child,
-    port: u16,
+    endpoint: rpc::Endpoint,
     index_dir: PathBuf,
 }
 
@@ -51,17 +51,6 @@ impl Drop for ServerGuard {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
 }
 
 /// Start `tgrep serve` with a 1 MB memory cap so the indexer flushes mid-build.
@@ -84,39 +73,25 @@ fn start_capped_server(root: &Path) -> ServerGuard {
         .spawn()
         .expect("failed to start tgrep serve");
 
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    let port = loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(30),
-            "tgrep serve did not start within 30s"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{p}")).is_ok()
-        {
-            break p as u16;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     ServerGuard {
         child,
-        port,
+        endpoint,
         index_dir,
     }
 }
 
 /// Poll status until the background build reports it has finished indexing.
-fn wait_for_indexing_done(port: u16) {
+fn wait_for_indexing_done(endpoint: rpc::Endpoint) {
     let start = Instant::now();
     loop {
         assert!(
             start.elapsed() <= Duration::from_secs(120),
             "indexing did not finish within 120s"
         );
-        if let Ok(resp) = send_request(port, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
+        if let Ok(resp) =
+            rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp)
             && v.pointer("/result/indexing").and_then(|v| v.as_bool()) == Some(false)
         {
@@ -145,7 +120,7 @@ fn wait_for_complete_meta(index_dir: &Path) -> serde_json::Value {
     }
 }
 
-fn search_count(port: u16, pattern: &str) -> u64 {
+fn search_count(endpoint: rpc::Endpoint, pattern: &str) -> u64 {
     let req = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "search",
@@ -153,7 +128,7 @@ fn search_count(port: u16, pattern: &str) -> u64 {
         "params": { "pattern": pattern }
     })
     .to_string();
-    let resp = send_request(port, &req).expect("search request failed");
+    let resp = rpc::send_request(endpoint, &req).expect("search request failed");
     let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
     assert!(v.get("error").is_none(), "search error: {v}");
     v.pointer("/result/num_matches")
@@ -166,9 +141,9 @@ fn memory_capped_build_still_produces_complete_searchable_index() {
     let dir = setup_fixture();
     let root = dir.path().join("src");
     let server = start_capped_server(&root);
-    let port = server.port;
+    let endpoint = server.endpoint;
 
-    wait_for_indexing_done(port);
+    wait_for_indexing_done(endpoint);
     let meta = wait_for_complete_meta(&server.index_dir);
 
     // Every file made it into the on-disk index.
@@ -180,16 +155,16 @@ fn memory_capped_build_still_produces_complete_searchable_index() {
 
     // A token shared by every file resolves to every file — full coverage.
     assert_eq!(
-        search_count(port, "UNIQUETOKEN"),
+        search_count(endpoint, "UNIQUETOKEN"),
         NUM_FILES as u64,
         "all files should be searchable after a memory-capped build"
     );
 
     // Tokens unique to the very first and very last files (the last one indexed
     // only after several incremental flushes) are both findable.
-    assert_eq!(search_count(port, "UNIQUETOKEN0\\b"), 1);
+    assert_eq!(search_count(endpoint, "UNIQUETOKEN0\\b"), 1);
     assert_eq!(
-        search_count(port, &format!("UNIQUETOKEN{}\\b", NUM_FILES - 1)),
+        search_count(endpoint, &format!("UNIQUETOKEN{}\\b", NUM_FILES - 1)),
         1,
         "file indexed in the final batch (post-flush) must be searchable"
     );

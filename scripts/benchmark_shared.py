@@ -364,6 +364,8 @@ def rpc(marker, method, params, timeout=30):
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     if "protocol" in marker:
         request.update({k: marker[k] for k in ("protocol", "instance", "repository")})
+    else:
+        request["authorization"] = marker["authorization"]
     with socket.create_connection(("127.0.0.1", marker["port"]), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(json.dumps(request).encode() + b"\n")
@@ -372,6 +374,8 @@ def rpc(marker, method, params, timeout=30):
     if not line.endswith(b"\n") or len(line) > 64 * 1024 * 1024:
         raise RuntimeError("Incomplete/oversized RPC response")
     response = json.loads(line)
+    if "protocol" not in marker and response.get("instance") != marker["instance"]:
+        raise RuntimeError("RPC identity mismatch")
     if response.get("id") != 1 or "error" in response:
         raise RuntimeError(f"RPC {method}: {response}")
     result = response["result"]
@@ -602,6 +606,8 @@ class Servers:
             if predicate(last):
                 return last
             time.sleep(.02)
+        if isinstance(last, dict) and "authorization" in last:
+            last = "waiting for current server registration"
         raise TimeoutError(f"Readiness deadline exceeded; last status: {last}")
 
     def statuses(self):

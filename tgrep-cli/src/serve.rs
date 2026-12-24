@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use tgrep_core::builder;
 use tgrep_core::hybrid::HybridIndex;
+use tgrep_core::managed::{self, Id};
 use tgrep_core::query;
 
 mod index_cleanup;
@@ -181,18 +182,17 @@ impl RefreshControl {
     }
 }
 
-/// Server discovery info, written to `serve.json`.
-#[derive(Debug, Serialize, Deserialize)]
+/// Private discovery record. Only the instance, never the credential, is echoed.
+#[derive(Serialize, Deserialize)]
 pub struct ServerInfo {
     pub pid: u32,
     pub port: u16,
     /// Random identity of the server process that wrote this file. Every
     /// response carries it, so a client can tell its server apart from an
     /// unrelated listener that reused the port of a server that died without
-    /// removing `serve.json`. Absent in files written by older servers, whose
-    /// responses are then accepted unverified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
+    /// removing `serve.json`.
+    instance: String,
+    authorization: Id,
 }
 
 /// How long a client waits for the loopback connection to a server.
@@ -202,62 +202,83 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ServerInfo {
     pub(crate) fn new(port: u16) -> Result<Self> {
-        let instance = tgrep_core::managed::Id::new()
-            .map_err(|error| anyhow::anyhow!("could not generate server identity: {error}"))?;
         Ok(Self {
             pid: std::process::id(),
             port,
-            instance: Some(instance.as_str().to_string()),
+            instance: Id::new()?.to_string(),
+            authorization: Id::new()?,
         })
     }
 
     /// Publish atomically: a client never reads a truncated file, and a
     /// crash leaves either the old file or the new one.
     pub fn save(&self, index_dir: &Path) -> Result<()> {
-        let path = index_dir.join("serve.json");
-        let staged = index_dir.join(format!("serve.json.{}.tmp", std::process::id()));
-        let json = serde_json::to_string(self)?;
-        let result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&staged)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&staged, &path)?;
-            sync_parent_dir(&path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&staged);
-        }
-        Ok(result?)
+        managed::publish_private_control_file(
+            &index_dir.join("serve.json"),
+            &serde_json::to_value(self)?,
+        )
+        .context("could not publish owner-only serve.json")?;
+        Ok(())
     }
 
     pub fn load(index_dir: &Path) -> Result<Self> {
-        let path = index_dir.join("serve.json");
-        let data = std::fs::read_to_string(path)?;
-        let info: Self = serde_json::from_str(&data)?;
-        Ok(info)
+        // `serve` publishes to the resolved index directory, and the private
+        // reader rejects a linked parent. The record itself must not be a link.
+        let index_dir = std::fs::canonicalize(index_dir)?;
+        let data = managed::read_private_control_file(&index_dir.join("serve.json"))?;
+        Ok(serde_json::from_value(data)?)
+    }
+
+    pub fn discover(index_dir: &Path) -> Option<Self> {
+        if matches!(index_dir.join("serve.json").try_exists(), Ok(false)) {
+            return None;
+        }
+        match Self::load(index_dir) {
+            Ok(info) => Some(info),
+            Err(_) => {
+                eprintln!(
+                    "warning: ignoring incompatible or unsafe serve.json; restart tgrep serve with the current version"
+                );
+                None
+            }
+        }
     }
 
     pub fn cleanup(index_dir: &Path) {
         let _ = std::fs::remove_file(index_dir.join("serve.json"));
     }
 
-    /// Connect with bounded connect and write timeouts; a dead or wedged
+    /// Authenticate every request with bounded timeouts; a dead or wedged
     /// server must degrade to the local index instead of hanging the client.
-    pub fn connect(&self, read_timeout: Duration) -> Result<TcpStream> {
+    pub fn send_request(
+        &self,
+        request: &serde_json::Value,
+        read_timeout: Duration,
+    ) -> Result<TcpStream> {
+        #[derive(Serialize)]
+        struct Authorized<'a> {
+            authorization: &'a Id,
+            #[serde(flatten)]
+            request: &'a serde_json::Value,
+        }
+
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
-        let stream = TcpStream::connect_timeout(&address, CLIENT_CONNECT_TIMEOUT)?;
+        let mut stream = TcpStream::connect_timeout(&address, CLIENT_CONNECT_TIMEOUT)?;
         stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
+        let envelope = Authorized {
+            authorization: &self.authorization,
+            request,
+        };
+        writeln!(stream, "{}", serde_json::to_string(&envelope)?)?;
+        stream.flush()?;
         Ok(stream)
     }
 
     /// Reject a response from a listener that is not the server that wrote
     /// this `serve.json`.
     pub fn verify_response(&self, response: &serde_json::Value) -> Result<()> {
-        let Some(expected) = &self.instance else {
-            return Ok(());
-        };
+        let expected = &self.instance;
         let actual = response.get("instance").and_then(|value| value.as_str());
         anyhow::ensure!(
             actual == Some(expected.as_str()),
@@ -268,18 +289,21 @@ impl ServerInfo {
     }
 }
 
+fn valid_credential(expected: &Id, token: Option<&str>) -> bool {
+    token.is_some_and(|token| {
+        // Hash equality is constant-time; identity comparisons are not credentials.
+        token.len() == expected.as_str().len()
+            && blake3::hash(token.as_bytes()) == blake3::hash(expected.as_str().as_bytes())
+    })
+}
+
 /// Attempt to acquire an exclusive lock on `serve.lock` inside the index
 /// directory. Returns the held `File` (must be kept alive for the duration of
 /// the server or standalone build) or an error when another writer is running.
 fn try_acquire_server_lock(index_dir: &Path) -> Result<File> {
     std::fs::create_dir_all(index_dir)?;
     let lock_path = index_dir.join("serve.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = tgrep_core::rooted::open_plain_file_rw(&lock_path)
         .with_context(|| format!("could not open index writer lock {}", lock_path.display()))?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
@@ -308,6 +332,10 @@ fn try_acquire_server_lock(index_dir: &Path) -> Result<File> {
 
 pub(crate) fn prepare_index_directory(root: &Path, index_dir: &Path) -> Result<(PathBuf, File)> {
     tgrep_core::managed::reject_unguarded(index_dir)?;
+    if let Ok(canonical) = std::fs::canonicalize(index_dir) {
+        tgrep_core::managed::reject_unguarded(&canonical)?;
+    }
+    tgrep_core::rooted::reject_linked_dir(root, index_dir)?;
     std::fs::create_dir_all(index_dir)?;
     let index_dir = std::fs::canonicalize(index_dir)?;
     tgrep_core::managed::reject_unguarded(&index_dir)?;
@@ -315,6 +343,9 @@ pub(crate) fn prepare_index_directory(root: &Path, index_dir: &Path) -> Result<(
         !root.starts_with(&index_dir),
         "index directory must not contain the source root"
     );
+    for name in staged_publish_order().chain(["serve.lock", "serve.json"]) {
+        tgrep_core::rooted::reject_linked_file(&index_dir.join(name))?;
+    }
     let lock_file = try_acquire_server_lock(&index_dir)?;
     index_cleanup::recover_pending(&index_dir)
         .context("recovering an interrupted index publication")?;
@@ -1080,9 +1111,8 @@ pub fn run(root: &Path, index_path: Option<&Path>, options: ServeOptions<'_>) ->
     });
 
     // Write server info
-    let info = ServerInfo::new(port)?;
+    let info = Arc::new(ServerInfo::new(port)?);
     info.save(&index_dir)?;
-    let instance: Arc<str> = Arc::from(info.instance.as_deref().unwrap_or_default());
 
     eprintln!(
         "[trace] serve ready in {:.1}ms. TCP on port {}. Cache: max {} entries / {} MiB \
@@ -1171,12 +1201,12 @@ pub fn run(root: &Path, index_path: Option<&Path>, options: ServeOptions<'_>) ->
             Ok(stream) => {
                 let slot = slots.acquire();
                 let state = Arc::clone(&state);
-                let instance = Arc::clone(&instance);
+                let info = Arc::clone(&info);
                 let spawned = thread::Builder::new()
                     .name("tgrep-connection".to_string())
                     .spawn(move || {
                         let _slot = slot;
-                        if let Err(e) = handle_connection(stream, &state, &instance) {
+                        if let Err(e) = handle_connection(stream, &state, &info) {
                             eprintln!("[trace] connection error: {e}");
                         }
                     });
@@ -1690,7 +1720,7 @@ mod read_bounded_line_tests {
     }
 }
 
-fn handle_connection(stream: TcpStream, state: &Arc<ServerState>, instance: &str) -> Result<()> {
+fn handle_connection(stream: TcpStream, state: &Arc<ServerState>, info: &ServerInfo) -> Result<()> {
     stream.set_read_timeout(Some(CONNECTION_IDLE_TIMEOUT))?;
     stream.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -1704,6 +1734,14 @@ fn handle_connection(stream: TcpStream, state: &Arc<ServerState>, instance: &str
             Err(error) if is_timeout(&error) => break,
             Err(error) => return Err(error),
         };
+        let Some(request) = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .filter(|req| valid_credential(&info.authorization, req["authorization"].as_str()))
+        else {
+            writeln!(writer, "{}", json_rpc_error(None, -32000, "Unauthorized"))?;
+            break;
+        };
+        let instance = &info.instance;
         let part_lost = std::cell::Cell::new(false);
         let send_part = |part: &str| {
             let mut writer = &stream;
@@ -1713,7 +1751,7 @@ fn handle_connection(stream: TcpStream, state: &Arc<ServerState>, instance: &str
             part_lost.set(!sent);
             sent
         };
-        let response = process_request_streaming(&line, state, &send_part);
+        let response = process_request_streaming(&request, state, &send_part);
         if part_lost.get() {
             // Nobody is left to read the rest of the reply.
             break;
@@ -1753,7 +1791,7 @@ fn with_instance<'a>(response: &'a str, instance: &str) -> std::borrow::Cow<'a, 
 
 #[cfg(test)]
 fn process_request(request: &str, state: &Arc<ServerState>) -> String {
-    process_request_streaming(request, state, &|_| true)
+    process_request_streaming(&serde_json::from_str(request).unwrap(), state, &|_| true)
 }
 
 /// Serve one request. `send_part` sends an early part of a reply that the
@@ -1761,17 +1799,10 @@ fn process_request(request: &str, state: &Arc<ServerState>) -> String {
 /// whether it could be sent. A part that could not be sent means the client
 /// is gone, and the handler gives up.
 fn process_request_streaming(
-    request: &str,
+    req: &serde_json::Value,
     state: &Arc<ServerState>,
     send_part: &dyn Fn(&str) -> bool,
 ) -> String {
-    let req: serde_json::Value = match serde_json::from_str(request) {
-        Ok(v) => v,
-        Err(e) => {
-            return json_rpc_error(None, -32700, &format!("Parse error: {e}"));
-        }
-    };
-
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req
@@ -6756,9 +6787,9 @@ fn create_empty_index(index_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(index_dir)?;
     tgrep_core::meta::remove_file_evidence(index_dir)?;
     // Empty lookup.bin, index.bin, files.bin
-    std::fs::write(index_dir.join("lookup.bin"), b"")?;
-    std::fs::write(index_dir.join("index.bin"), b"")?;
-    std::fs::write(index_dir.join("files.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("lookup.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("index.bin"), b"")?;
+    tgrep_core::rooted::write_plain_file(&index_dir.join("files.bin"), b"")?;
     tgrep_core::path_index::remove_extra_paths(index_dir)?;
     let mut meta = IndexMeta::new("", 0, 0);
     meta.complete = false; // empty skeleton — not a complete index
@@ -9479,10 +9510,10 @@ mod tests {
     fn responses_carry_the_identity_their_client_verifies() {
         let temp = TempDir::new().unwrap();
         let info = ServerInfo::new(4242).unwrap();
-        let instance = info.instance.clone().unwrap();
+        let instance = info.instance.clone();
         info.save(temp.path()).unwrap();
         let loaded = ServerInfo::load(temp.path()).unwrap();
-        assert_eq!(loaded.instance.as_deref(), Some(instance.as_str()));
+        assert_eq!(loaded.instance, instance);
         assert!(
             std::fs::read_dir(temp.path())
                 .unwrap()
@@ -9517,14 +9548,9 @@ mod tests {
             assert!(error.to_string().contains("stale serve.json"), "{error}");
         }
 
-        // Files written by older servers carry no identity; their responses
-        // are accepted as before.
-        let legacy: ServerInfo = serde_json::from_str(r#"{"pid":1,"port":2}"#).unwrap();
-        assert!(legacy.instance.is_none());
-        legacy
-            .verify_response(&serde_json::json!({"result": {}}))
-            .unwrap();
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("instance"));
+        let legacy = serde_json::json!({"pid":1,"port":2,"instance":"old"});
+        managed::publish_private_control_file(&temp.path().join("serve.json"), &legacy).unwrap();
+        assert!(ServerInfo::load(temp.path()).is_err());
     }
 
     #[test]

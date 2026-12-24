@@ -3,6 +3,8 @@
 //! Starts a `tgrep serve` instance and fires multiple parallel search requests
 //! over TCP to verify the server handles concurrency correctly.
 
+pub mod rpc;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -53,7 +55,7 @@ fn tgrep_bin() -> std::path::PathBuf {
 
 struct ServerGuard {
     child: Child,
-    port: u16,
+    endpoint: rpc::Endpoint,
 }
 
 impl Drop for ServerGuard {
@@ -81,24 +83,7 @@ fn start_server(root: &Path) -> ServerGuard {
         .spawn()
         .expect("failed to start tgrep serve");
 
-    // Wait for serve.json to appear
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    let port = loop {
-        if start.elapsed() > Duration::from_secs(30) {
-            panic!("tgrep serve did not start within 30 seconds");
-        }
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-        {
-            // Verify we can connect
-            if TcpStream::connect(format!("127.0.0.1:{p}")).is_ok() {
-                break p as u16;
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
 
     // Wait for indexing to complete by polling status
     let start = Instant::now();
@@ -107,7 +92,8 @@ fn start_server(root: &Path) -> ServerGuard {
             // Proceed anyway; tests may still pass with partial index
             break;
         }
-        if let Ok(resp) = send_request(port, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
+        if let Ok(resp) =
+            rpc::send_request(endpoint, r#"{"jsonrpc":"2.0","method":"status","id":0}"#)
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp)
         {
             let indexing = v
@@ -121,19 +107,7 @@ fn start_server(root: &Path) -> ServerGuard {
         thread::sleep(Duration::from_millis(200));
     }
 
-    ServerGuard { child, port }
-}
-
-/// Send a single JSON-RPC request and read the response.
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
+    ServerGuard { child, endpoint }
 }
 
 /// Build a search JSON-RPC request.
@@ -162,20 +136,86 @@ fn search_request_with_opts(id: u64, pattern: &str, opts: serde_json::Value) -> 
     .to_string()
 }
 
+#[test]
+fn every_request_requires_the_current_private_credential() {
+    use serde_json::{Value, json};
+    use tgrep_core::managed::read_private_control_file;
+
+    let dir = setup_fixture();
+    let root = dir.path().join("src");
+    let marker = root.join(".tgrep_test_index").join("serve.json");
+    let first = start_server(&root);
+    let old = read_private_control_file(&marker).unwrap();
+    drop(first);
+    let server = start_server(&root);
+    let info = read_private_control_file(&marker).unwrap();
+    assert!(info["authorization"] != old["authorization"]);
+    assert!(info["authorization"] != info["instance"]);
+    let endpoint = server.endpoint;
+    let denied = json!({
+        "jsonrpc": "2.0", "id": null,
+        "error": {"code": -32000, "message": "Unauthorized"}
+    });
+    for method in ["search", "files", "status", "reload"] {
+        for auth in [
+            None,
+            Some(&info["instance"]),
+            Some(&old["authorization"]),
+            Some(&Value::Null),
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = json!({
+                "jsonrpc": "2.0", "id": 42, "method": method,
+                "params": {"pattern": "alpha_handler", "stream": true}
+            });
+            if let Some(auth) = auth {
+                request["authorization"] = auth.clone();
+            }
+            writeln!(stream, "{request}").unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), denied);
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        }
+    }
+
+    let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status = json!({"jsonrpc": "2.0", "id": 1, "method": "status"});
+    endpoint.write(&mut stream, status.clone()).unwrap();
+    writeln!(stream, "{status}").unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    let first = lines.next().unwrap().unwrap();
+    assert!(!first.contains(info["authorization"].as_str().unwrap()));
+    let reply: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(reply["instance"], info["instance"]);
+    assert!(reply["result"]["num_files"].is_number());
+    assert_eq!(
+        serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap(),
+        denied
+    );
+}
+
 // ─── Concurrent search tests ─────────────────────────────────────────
 
 #[test]
 fn concurrent_identical_searches() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     // Fire 10 identical search requests in parallel
     let handles: Vec<_> = (0..10)
         .map(|i| {
             thread::spawn(move || {
                 let req = search_request(i, "function");
-                let resp = send_request(port, &req).expect("request failed");
+                let resp = rpc::send_request(endpoint, &req).expect("request failed");
                 let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
                 assert!(v.get("error").is_none(), "got error: {v}");
                 let num_matches = v
@@ -204,7 +244,7 @@ fn concurrent_identical_searches() {
 fn concurrent_different_searches() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     let patterns = vec![
         "function",
@@ -227,7 +267,7 @@ fn concurrent_different_searches() {
             let patterns = Arc::clone(&patterns);
             thread::spawn(move || {
                 let req = search_request(i as u64, patterns[i]);
-                let resp = send_request(port, &req).expect("request failed");
+                let resp = rpc::send_request(endpoint, &req).expect("request failed");
                 let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
                 assert!(
                     v.get("error").is_none(),
@@ -260,7 +300,7 @@ fn server_supports_negative_lookahead_fallback() {
     let server = start_server(dir.path().join("src").as_path());
 
     let req = search_request(1, r"alpha_handler(?!\()");
-    let resp = send_request(server.port, &req).expect("request failed");
+    let resp = rpc::send_request(server.endpoint, &req).expect("request failed");
     let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
     assert!(v.get("error").is_none(), "got error: {v}");
     assert_eq!(
@@ -269,7 +309,7 @@ fn server_supports_negative_lookahead_fallback() {
     );
 
     let req = search_request(2, r"alpha_handler(?!_missing)");
-    let resp = send_request(server.port, &req).expect("request failed");
+    let resp = rpc::send_request(server.endpoint, &req).expect("request failed");
     let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
     assert!(v.get("error").is_none(), "got error: {v}");
     assert!(
@@ -284,7 +324,7 @@ fn server_supports_negative_lookahead_fallback() {
 fn concurrent_searches_with_different_options() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     // Fire searches with varying options concurrently
     let handles: Vec<_> = vec![
@@ -294,7 +334,7 @@ fn concurrent_searches_with_different_options() {
                 "widget",
                 serde_json::json!({"case_insensitive": true}),
             );
-            let resp = send_request(port, &req).expect("request failed");
+            let resp = rpc::send_request(endpoint, &req).expect("request failed");
             let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
             assert!(
                 v.get("error").is_none(),
@@ -312,7 +352,7 @@ fn concurrent_searches_with_different_options() {
         }),
         thread::spawn(move || {
             let req = search_request_with_opts(2, "fn", serde_json::json!({"files_only": true}));
-            let resp = send_request(port, &req).expect("request failed");
+            let resp = rpc::send_request(endpoint, &req).expect("request failed");
             let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
             assert!(v.get("error").is_none(), "files_only search failed: {v}");
             let n = v
@@ -325,7 +365,7 @@ fn concurrent_searches_with_different_options() {
         thread::spawn(move || {
             // max_count is per-file, so use max_count=1 to limit each file to 1 match
             let req = search_request_with_opts(3, "value", serde_json::json!({"max_count": 1}));
-            let resp = send_request(port, &req).expect("request failed");
+            let resp = rpc::send_request(endpoint, &req).expect("request failed");
             let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
             assert!(v.get("error").is_none(), "max_count search failed: {v}");
             let matches = v
@@ -349,7 +389,7 @@ fn concurrent_searches_with_different_options() {
         thread::spawn(move || {
             let req =
                 search_request_with_opts(4, "alpha_handler", serde_json::json!({"glob": ["*.rs"]}));
-            let resp = send_request(port, &req).expect("request failed");
+            let resp = rpc::send_request(endpoint, &req).expect("request failed");
             let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
             assert!(v.get("error").is_none(), "glob search failed: {v}");
             let n = v
@@ -362,7 +402,7 @@ fn concurrent_searches_with_different_options() {
         thread::spawn(move || {
             let req =
                 search_request_with_opts(5, "String", serde_json::json!({"fixed_string": true}));
-            let resp = send_request(port, &req).expect("request failed");
+            let resp = rpc::send_request(endpoint, &req).expect("request failed");
             let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
             assert!(v.get("error").is_none(), "fixed_string search failed: {v}");
             let n = v
@@ -386,7 +426,7 @@ fn concurrent_searches_with_different_options() {
 fn concurrent_high_volume_searches() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     // Stress test: 50 concurrent requests
     let num_requests = 50;
@@ -401,7 +441,7 @@ fn concurrent_high_volume_searches() {
                     _ => "let",
                 };
                 let req = search_request(i, pattern);
-                let resp = send_request(port, &req).expect("request failed");
+                let resp = rpc::send_request(endpoint, &req).expect("request failed");
                 let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
                 assert!(
                     v.get("error").is_none(),
@@ -430,11 +470,11 @@ fn concurrent_high_volume_searches() {
 fn concurrent_searches_on_single_connection() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     // Multiple threads sharing separate connections but also test pipelining
     // on a single connection: send multiple requests before reading responses
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -444,7 +484,9 @@ fn concurrent_searches_on_single_connection() {
     // Send all requests
     for (i, pattern) in patterns.iter().enumerate() {
         let req = search_request(i as u64, pattern);
-        writeln!(stream, "{req}").unwrap();
+        endpoint
+            .write(&mut stream, serde_json::from_str(&req).unwrap())
+            .unwrap();
     }
     stream.flush().unwrap();
 
@@ -473,7 +515,7 @@ fn concurrent_searches_on_single_connection() {
 fn concurrent_search_and_status_requests() {
     let dir = setup_fixture();
     let server = start_server(dir.path().join("src").as_path());
-    let port = server.port;
+    let endpoint = server.endpoint;
 
     // Mix search and status requests concurrently
     let handles: Vec<_> = (0..20)
@@ -482,7 +524,7 @@ fn concurrent_search_and_status_requests() {
                 if i % 3 == 0 {
                     // Status request
                     let req = r#"{"jsonrpc":"2.0","method":"status","id":100}"#;
-                    let resp = send_request(port, req).expect("status request failed");
+                    let resp = rpc::send_request(endpoint, req).expect("status request failed");
                     let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
                     assert!(v.get("error").is_none(), "status request failed: {v}");
                     assert!(
@@ -492,7 +534,7 @@ fn concurrent_search_and_status_requests() {
                 } else {
                     // Search request
                     let req = search_request(i, "fn");
-                    let resp = send_request(port, &req).expect("search request failed");
+                    let resp = rpc::send_request(endpoint, &req).expect("search request failed");
                     let v: serde_json::Value = serde_json::from_str(&resp).expect("invalid JSON");
                     assert!(v.get("error").is_none(), "search request {i} failed: {v}");
                 }

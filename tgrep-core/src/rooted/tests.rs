@@ -435,3 +435,116 @@ fn fifo_swap_before_final_open_is_nonblocking() {
     });
     assert_eq!(opened.unwrap_err().kind(), ErrorKind::InvalidInput);
 }
+
+#[test]
+fn index_directories_are_refused_only_through_links_inside_the_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let (repo, outside) = (base.join("repo"), base.join("outside"));
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir(repo.join("plain")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(repo.join("file"), "x").unwrap();
+    link_directory(&outside, &repo.join(".tgrep"));
+    link_directory(&outside, &base.join("alias"));
+    link_directory(&repo.join("plain"), &base.join("inward"));
+    link_directory(&repo.join(".tgrep"), &base.join("chain"));
+
+    let check = |root: &Path| {
+        for refused in [
+            "repo/.tgrep",
+            "repo/.tgrep/",
+            "repo/.tgrep/.",
+            "repo/.tgrep/nested",
+            "repo/src/../.tgrep",
+            "repo/missing/../.tgrep",
+            "chain",
+            "chain/nested",
+            "repo/file",
+        ] {
+            assert!(
+                reject_linked_dir(root, &base.join(refused)).is_err(),
+                "{refused} from {}",
+                root.display()
+            );
+        }
+        for allowed in [
+            "repo/plain/",
+            "repo/new/nested",
+            "outside/new",
+            "alias",
+            "alias/new",
+            "inward",
+        ] {
+            reject_linked_dir(root, &base.join(allowed))
+                .unwrap_or_else(|error| panic!("{allowed} from {}: {error}", root.display()));
+        }
+    };
+    check(&repo);
+    // A root below the repository's top still covers the whole checkout.
+    fs::create_dir(repo.join(".git")).unwrap();
+    check(&repo.join("src"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_index_directory_targets_resolve_like_the_filesystem() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("deep")).unwrap();
+    fs::create_dir(base.join("outside")).unwrap();
+    symlink(base.join("outside"), repo.join(".tgrep")).unwrap();
+    symlink("repo/deep", base.join("relative")).unwrap();
+    symlink("loop", base.join("loop")).unwrap();
+
+    // `..` leaves the link's target, not the directory that holds the link.
+    assert!(reject_linked_dir(&repo, &base.join("relative/../.tgrep")).is_err());
+    assert!(reject_linked_dir(&repo, &base.join("loop")).is_err());
+    reject_linked_dir(&repo, &base.join("relative/../deep")).unwrap();
+}
+
+#[test]
+fn hard_linked_index_files_are_not_overwritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let linked = temp.path().join("meta.json");
+    fs::write(&original, "original").unwrap();
+    fs::hard_link(&original, &linked).unwrap();
+
+    assert!(write_plain_file(&linked, b"new").is_err());
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    // Opening a lock file leaves its contents alone, so it stays allowed.
+    drop(open_plain_file_rw(&linked).unwrap());
+
+    fs::remove_file(&original).unwrap();
+    write_plain_file(&linked, b"new").unwrap();
+    assert_eq!(fs::read_to_string(&linked).unwrap(), "new");
+}
+
+#[test]
+fn index_file_replaced_by_a_link_before_opening_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let output = temp.path().join("meta.json");
+    fs::write(&original, "original").unwrap();
+    fs::write(&output, "index").unwrap();
+    let linked = std::cell::Cell::new(true);
+    let result = open_plain_output_with(&output, false, true, || {
+        fs::remove_file(&output).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&original, &output).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&original, &output) {
+            Ok(()) => {}
+            // Creating symlinks needs a privilege the test account may lack.
+            Err(error) if error.raw_os_error() == Some(1314) => linked.set(false),
+            Err(error) => panic!("{error}"),
+        }
+    });
+    if linked.get() {
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    }
+}

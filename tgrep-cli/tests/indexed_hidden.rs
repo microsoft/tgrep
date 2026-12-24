@@ -3,6 +3,8 @@
 //! incomplete index or a watcher that never delivered an update. Positive globs
 //! filter the indexed corpus; filesystem scans retain their override semantics.
 
+pub mod rpc;
+
 use assert_cmd::Command;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -504,7 +506,7 @@ impl WatchMode {
 struct ServerGuard {
     child: Option<Child>,
     log: NamedTempFile,
-    port: Option<u16>,
+    endpoint: Option<rpc::Endpoint>,
     mode: WatchMode,
 }
 
@@ -546,7 +548,7 @@ impl ServerGuard {
         let mut server = Self {
             child: Some(child),
             log,
-            port: None,
+            endpoint: None,
             mode,
         };
         let started = Instant::now();
@@ -561,10 +563,10 @@ impl ServerGuard {
                         && let Ok(port) = u16::try_from(port)
                         && TcpStream::connect(("127.0.0.1", port)).is_ok()
                     {
-                        server.port = Some(port);
+                        server.endpoint = Some(rpc::Endpoint::from_info(&info));
                         break;
                     }
-                    data
+                    "waiting for the current server".to_string()
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => error.to_string(),
                 Err(error) => panic!("cannot read {}: {error}", serve_json.display()),
@@ -619,11 +621,12 @@ impl ServerGuard {
     }
 
     fn rpc(&self, method: &str) -> Value {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port.unwrap())).unwrap();
+        let endpoint = self.endpoint.unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).unwrap();
         stream.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(WAIT_TIMEOUT)).unwrap();
         let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method});
-        writeln!(stream, "{request}").unwrap();
+        endpoint.write(&mut stream, request).unwrap();
         stream.flush().unwrap();
         let mut response = String::new();
         BufReader::new(stream).read_line(&mut response).unwrap();

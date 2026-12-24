@@ -17,9 +17,9 @@
 //! deliberate: it keeps the test measuring cap propagation rather than whatever
 //! the default happens to be.
 
+pub mod rpc;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -69,20 +69,9 @@ fn setup_fixture() -> TempDir {
     dir
 }
 
-fn send_request(port: u16, request: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(stream, "{request}")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
-}
-
 /// Paths that matched, so a failure names the missing file instead of just
 /// reporting a count that is one too low.
-fn matching_paths(port: u16, pattern: &str) -> Vec<String> {
+fn matching_paths(endpoint: rpc::Endpoint, pattern: &str) -> Vec<String> {
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "search",
@@ -90,7 +79,7 @@ fn matching_paths(port: u16, pattern: &str) -> Vec<String> {
         "params": { "pattern": pattern }
     })
     .to_string();
-    let response = send_request(port, &request).expect("search request failed");
+    let response = rpc::send_request(endpoint, &request).expect("search request failed");
     let value: serde_json::Value = serde_json::from_str(&response).expect("invalid JSON response");
     let matches = value
         .pointer("/result/matches")
@@ -110,25 +99,6 @@ fn matching_paths(port: u16, pattern: &str) -> Vec<String> {
     paths.sort();
     paths.dedup();
     paths
-}
-
-fn wait_for_port(index_dir: &Path) -> u16 {
-    let serve_json = index_dir.join("serve.json");
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() <= Duration::from_secs(60),
-            "tgrep serve did not start within 60 seconds"
-        );
-        if let Ok(data) = fs::read_to_string(&serve_json)
-            && let Ok(info) = serde_json::from_str::<serde_json::Value>(&data)
-            && let Some(p) = info.get("port").and_then(|v| v.as_u64())
-            && TcpStream::connect(format!("127.0.0.1:{p}")).is_ok()
-        {
-            return p as u16;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// Block until the startup stale check has finished applying its diff.
@@ -208,9 +178,9 @@ fn serving_an_index_built_with_an_explicit_max_filesize_keeps_large_files() {
         .expect("failed to spawn tgrep serve");
     let _guard = ServerGuard { child };
 
-    let port = wait_for_port(&index_dir);
+    let (_, endpoint) = rpc::wait_for_server(&index_dir);
     wait_for_stale_check(&serve_log);
-    let paths = matching_paths(port, MARKER);
+    let paths = matching_paths(endpoint, MARKER);
 
     assert_eq!(
         paths,

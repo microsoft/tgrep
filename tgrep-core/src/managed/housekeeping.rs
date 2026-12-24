@@ -307,12 +307,17 @@ mod tests {
                 contents.push(b'\n');
                 std::fs::write(&path, contents).unwrap();
             }
+            // A slow runner must not end the pass on its elapsed budget before
+            // it reaches the modified object.
+            let mut policy = namespace.policy().unwrap();
+            policy.policy.collection.max_duration_ms = policy.policy.work.operation_timeout_ms;
+            let policy = namespace
+                .update_policy(policy.version, policy.policy)
+                .unwrap();
             let request = CollectionRequest {
-                policy_version: 1,
+                policy_version: policy.version,
                 allocation_version: 1,
-                bounds: CollectionBounds::from_policy(
-                    &namespace.policy().unwrap().policy.collection,
-                ),
+                bounds: CollectionBounds::from_policy(&policy.policy.collection),
                 cursor: None,
                 protect: Vec::new(),
             };

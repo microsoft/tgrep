@@ -150,26 +150,60 @@ fn guarded_generation_open_retries_only_exact_catalog_writer_contention() {
 }
 
 fn wait_json(process: &mut runtime::Process, flag: &str) -> Value {
+    wait_json_or_exit(process, flag)
+        .unwrap_or_else(|output| panic!("owned helper exited before readiness: {output:?}"))
+}
+
+fn wait_json_or_exit(process: &mut runtime::Process, flag: &str) -> Result<Value, Output> {
     let started = Instant::now();
     loop {
         for line in String::from_utf8_lossy(&process.stdout()).lines() {
             if let Ok(value) = serde_json::from_str::<Value>(line)
                 && value[flag] == true
             {
-                return value;
+                return Ok(value);
             }
         }
-        assert!(
-            process.running(),
-            "owned helper exited before readiness: {:?}",
-            process.finish(Duration::from_secs(1))
-        );
+        if !process.running() {
+            return Err(process.finish(Duration::from_secs(1)).unwrap());
+        }
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "owned helper readiness deadline"
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Starts `owner-hold` and waits for its `holding` handshake. As the contract
+/// allows, a helper that exits with only retryable, uncommitted
+/// `busy`/`catalog-io` before holding is rerun with the same claim.
+fn hold_claim(path: &Path) -> (runtime::Process, Value) {
+    let deadline = Instant::now() + CATALOG_BUSY_DEADLINE;
+    loop {
+        let mut child = owner_hold(path);
+        match wait_json_or_exit(&mut child, "holding") {
+            Ok(holding) => return (child, holding),
+            Err(output) => {
+                assert!(
+                    catalog_contention(&output) && Instant::now() < deadline,
+                    "owned helper exited before readiness: {output:?}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn catalog_contention(output: &Output) -> bool {
+    output.status.code() == Some(2)
+        && stdout_lines(&output.stdout).first().is_some_and(|frame| {
+            let error = &frame["error"];
+            error["category"] == "busy"
+                && error["reason_code"] == "catalog-io"
+                && error["retryable"] == true
+                && error["committed_state"] == "not-committed"
+        })
 }
 
 pub(super) fn held_owner(fixture: &Fixture, daemon: &Daemon) -> (OwnerClaim, runtime::Process) {
@@ -185,14 +219,7 @@ pub(super) fn held_owner(fixture: &Fixture, daemon: &Daemon) -> (OwnerClaim, run
         .path()
         .join(format!("{}.claim.json", claim.owner));
     fs::write(&path, serde_json::to_vec(&claim).unwrap()).unwrap();
-    let mut child =
-        runtime::Process::start(Command::new(assert_cmd::cargo::cargo_bin("tgrep")).args([
-            "shared",
-            "owner-hold",
-            "--claim",
-            path.to_str().unwrap(),
-        ]));
-    let holding = wait_json(&mut child, "holding");
+    let (child, holding) = hold_claim(&path);
     assert_eq!(holding["claim"], serde_json::to_value(&claim).unwrap());
     manage(&fixture.a, "owners.register", json!({"claim":claim}));
     (claim, child)
@@ -1129,14 +1156,8 @@ fn owner_holder_enforces_claim_file_size_limit() {
         }
         bytes.extend_from_slice(suffix.as_bytes());
         fs::write(&path, &bytes).unwrap();
-        let mut child =
-            runtime::Process::start(Command::new(assert_cmd::cargo::cargo_bin("tgrep")).args([
-                "shared",
-                "owner-hold",
-                "--claim",
-                path.to_str().unwrap(),
-            ]));
         if bytes.len() > limit {
+            let mut child = owner_hold(&path);
             child.close_input();
             let output = child.finish(Duration::from_secs(30)).unwrap();
             assert!(!output.status.success(), "{name}: {output:?}");
@@ -1151,7 +1172,7 @@ fn owner_holder_enforces_claim_file_size_limit() {
             daemon.rpc("owners.release", json!({"claim":claim}));
             drop(guard);
         } else {
-            let holding = wait_json(&mut child, "holding");
+            let (mut child, holding) = hold_claim(&path);
             assert_eq!(holding["claim"], prepared["claim"], "{name}");
             daemon.rpc("owners.register", json!({"claim":claim}));
             daemon.rpc("owners.release", json!({"claim":claim}));
@@ -1189,15 +1210,7 @@ fn owner_hold_refusal(path: &Path) -> Output {
     let deadline = Instant::now() + CATALOG_BUSY_DEADLINE;
     loop {
         let output = owner_hold(path).finish(Duration::from_secs(30)).unwrap();
-        let contended = output.status.code() == Some(2)
-            && stdout_lines(&output.stdout).first().is_some_and(|frame| {
-                let error = &frame["error"];
-                error["category"] == "busy"
-                    && error["reason_code"] == "catalog-io"
-                    && error["retryable"] == true
-                    && error["committed_state"] == "not-committed"
-            });
-        if !contended || Instant::now() >= deadline {
+        if !catalog_contention(&output) || Instant::now() >= deadline {
             return output;
         }
         thread::sleep(Duration::from_millis(20));

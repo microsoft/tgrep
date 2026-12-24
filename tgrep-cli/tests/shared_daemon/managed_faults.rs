@@ -665,10 +665,7 @@ fn live_post_commit_recovery_restores_attach_refresh_and_migration_without_resta
                 affected = completed(&daemon, &daemon.rpc("views.refresh", refresh));
             }
         }
-        let hit = daemon.rpc("testing.status", json!({}));
-        assert_eq!(hit["ticket"], hook.unwrap()["ticket"]);
-        assert_eq!(hit["stage"], "fired");
-        assert_eq!(hit["reached_operation"], affected["id"]);
+        let hook = hook.unwrap();
         let error_wait = Instant::now();
         while affected["error"].is_null() {
             assert!(
@@ -678,6 +675,12 @@ fn live_post_commit_recovery_restores_attach_refresh_and_migration_without_resta
             thread::sleep(Duration::from_millis(5));
             affected = daemon.rpc("operations.inspect", json!({"id":affected["id"]}));
         }
+        // The operation is saved as completed before the post-commit hook runs,
+        // so the hook is only known to have fired once its error is recorded.
+        let hit = daemon.rpc("testing.status", json!({}));
+        assert_eq!(hit["ticket"], hook["ticket"]);
+        assert_eq!(hit["stage"], "fired");
+        assert_eq!(hit["reached_operation"], affected["id"]);
         assert_eq!(affected["error"]["category"], "io", "{mode}: {affected}");
         assert_eq!(affected["committed_state"], "committed");
         let committed = &affected["result"]["current"];
@@ -1004,6 +1007,19 @@ fn collection_pass_short_of_boundary(record: &Value, object: &Value) -> bool {
         && (elapsed || !target.is_empty())
 }
 
+/// A pass that started while a scheduled traversal or inventory check held the
+/// namespace's member verifier fails before doing any work; it is retried from
+/// the same cursor.
+fn collection_verifier_busy(record: &Value) -> bool {
+    record["kind"] == "collection"
+        && record["state"] == "failed"
+        && record["committed_state"] == "not-committed"
+        && record["result"].is_null()
+        && record["error"]["category"] == "busy"
+        && record["error"]["reason_code"] == "member-verifier-active"
+        && record["error"]["retryable"] == true
+}
+
 #[test]
 fn collection_boundary_waits_accept_only_resumable_bounded_outcomes() {
     let object = json!("0123456789abcdef0123456789abcdef");
@@ -1136,6 +1152,9 @@ fn collection_at_boundary(
                     next_sequence: sequence + 1,
                 };
             }
+            Err(record) if collection_verifier_busy(&record) => {
+                daemon.rpc("testing.release", json!({"id":hook["ticket"]}));
+            }
             Err(record) => {
                 assert!(
                     collection_pass_short_of_boundary(&record, object),
@@ -1169,16 +1188,20 @@ fn finish_collection(
             "bounded collection did not finish: {continuation}"
         );
         let mut request = parked.request.clone();
-        request["cursor"] = continuation;
-        continuation = completed(
+        request["cursor"] = continuation.clone();
+        let record = terminal(
             daemon,
             &daemon.rpc(
                 "collections.start",
                 json!({"token":token(claim,next),"request":request}),
             ),
-        )["result"]["next"]
-            .clone();
+        );
         next += 1;
+        if collection_verifier_busy(&record) {
+            continue;
+        }
+        assert_eq!(record["state"], "completed", "{record}");
+        continuation = record["result"]["next"].clone();
     }
 }
 

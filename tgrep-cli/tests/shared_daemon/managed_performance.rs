@@ -212,6 +212,72 @@ fn measure(
     survey: &Survey<'_>,
     barrier: Option<&str>,
 ) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match measure_once(
+            daemon,
+            claim,
+            sequence,
+            method,
+            request.clone(),
+            survey,
+            barrier,
+        ) {
+            Ok(measured) => return measured,
+            Err(failed) if retry_measurement(method, &failed) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(failed) => panic!("{method} did not complete: {failed}"),
+        }
+    }
+}
+
+/// Whether a measured operation that failed with retryable, uncommitted
+/// catalog contention may be resubmitted with a new token. `not-committed`
+/// describes the view, not a generation the failed attempt may already have
+/// published, so only methods whose measured assertions hold for a reused
+/// generation are retried: migrations reuse one by design and collection
+/// passes are checked only against their own bounds. A retried attach could
+/// report a cold build as reused, so it fails instead.
+fn retry_measurement(method: &str, failed: &Value) -> bool {
+    matches!(method, "views.advance" | "collections.start")
+        && failed["error"]["category"] == "busy"
+        && failed["error"]["reason_code"] == "catalog-io"
+        && failed["error"]["retryable"] == true
+        && failed["committed_state"] == "not-committed"
+}
+
+#[test]
+fn measurements_retry_catalog_contention_only_when_assertions_survive_reuse() {
+    let contended = json!({
+        "state":"failed","committed_state":"not-committed",
+        "error":{"category":"busy","reason_code":"catalog-io","retryable":true}
+    });
+    for method in ["views.advance", "collections.start"] {
+        assert!(retry_measurement(method, &contended), "{method}");
+    }
+    // A cold attach may have published its generation before the failure.
+    assert!(!retry_measurement("views.attach", &contended));
+    let mut committed = contended.clone();
+    committed["committed_state"] = json!("committed");
+    let mut other = contended.clone();
+    other["error"]["reason_code"] = json!("catalog-checkpoint-readers-active");
+    let mut final_error = contended.clone();
+    final_error["error"]["retryable"] = json!(false);
+    for failed in [committed, other, final_error] {
+        assert!(!retry_measurement("views.advance", &failed), "{failed}");
+    }
+}
+
+fn measure_once(
+    daemon: &Daemon,
+    claim: &OwnerClaim,
+    sequence: &mut u64,
+    method: &str,
+    request: Value,
+    survey: &Survey<'_>,
+    barrier: Option<&str>,
+) -> Result<Value, Value> {
     let hook = barrier
         .map(|point| super::faults::pause_for_operation(daemon, point, &token(claim, *sequence)));
     let started = Instant::now();
@@ -263,8 +329,10 @@ fn measure(
             after["state"].as_str(),
             Some("completed" | "failed" | "cancelled")
         ) {
-            assert_eq!(after["state"], "completed", "{after}");
-            return json!({
+            if after["state"] != "completed" {
+                return Err(after);
+            }
+            return Ok(json!({
                 "method":method,"end_to_end_observed_us":micros(started),
                 "injected_barrier":barrier,"barrier_reached":barrier_reached,
                 "preparing_query_batches":preparing_batches,
@@ -272,7 +340,7 @@ fn measure(
                 "publication":publication(daemon,&after["result"]),
                 "collection":if method=="collections.start" {after["result"].clone()} else {Value::Null},
                 "observations":observations.finish()
-            });
+            }));
         }
         assert!(started.elapsed() < Duration::from_secs(60), "{after}");
         thread::sleep(Duration::from_millis(5));

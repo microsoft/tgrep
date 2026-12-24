@@ -36,7 +36,10 @@ static ERRORED: AtomicBool = AtomicBool::new(false);
 #[command(
     name = "tgrep",
     about = "Trigram-indexed grep — fast regex search for large codebases",
-    version
+    version,
+    // As in ripgrep, a flag may be repeated and its last value counts, so that
+    // an alias or a wrapper script can be given the flags it already sets.
+    args_override_self = true
 )]
 struct Cli {
     #[command(subcommand)]
@@ -149,7 +152,7 @@ struct Cli {
         global = true,
         value_name = "NUM",
         value_parser = clap::value_parser!(u64).range(1..),
-        conflicts_with_all = ["files_only", "files_without_match", "count", "count_matches", "quiet", "list_files"]
+        conflicts_with_all = ["quiet", "list_files"]
     )]
     max_results: Option<u64>,
 
@@ -835,7 +838,7 @@ enum Command {
 }
 
 /// Flags whose relative order changes the result, by clap id.
-const ORDERED_ARGS: [&str; 9] = [
+const ORDERED_ARGS: [&str; 29] = [
     "regexp",
     "pattern_file",
     "file_type",
@@ -845,6 +848,26 @@ const ORDERED_ARGS: [&str; 9] = [
     "ignore_case",
     "case_sensitive",
     "smart_case",
+    "with_filename",
+    "no_filename",
+    "line_number",
+    "no_line_number",
+    "heading",
+    "no_heading",
+    "color",
+    "pretty",
+    "files_only",
+    "files_without_match",
+    "count",
+    "count_matches",
+    "json",
+    "sort",
+    "sortr",
+    "sort_files",
+    "engine",
+    "pcre2",
+    "context_separator",
+    "no_context_separator",
 ];
 
 /// Push `(scope, index, id, value)` for every command-line occurrence of an
@@ -917,6 +940,24 @@ impl Cli {
             scope = subcommand;
         }
         cli.resolve_ordered_args(&matches, &args);
+        // The last output mode overrides the others, so clap cannot know which
+        // one `--max-results` has to work with.
+        let mode = [
+            (cli.files_only, "--files-with-matches"),
+            (cli.files_without_match, "--files-without-match"),
+            (cli.count, "--count"),
+            (cli.count_matches, "--count-matches"),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag));
+        if let Some(mode) = mode
+            && cli.max_results.is_some()
+        {
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--max-results <NUM>' cannot be used with '{mode}'"),
+            ));
+        }
         // `-e`/`-f` are global, so a parent command's patterns satisfy
         // `search` too. Clap validates each scope on its own, so the
         // positional pattern can only be required once all scopes are read.
@@ -971,7 +1012,6 @@ impl Cli {
         self.type_not.clear();
         self.type_add.clear();
         self.type_clear.clear();
-        let mut case_flag = None;
         for (_, _, id, value) in found {
             match id {
                 "regexp" => {
@@ -998,14 +1038,54 @@ impl Cli {
                     self.type_clear.push(value.clone());
                     self.type_ops.push(TypeOp::Clear(value));
                 }
-                _ => case_flag = Some(id),
+                // The remaining flags override each other. As in ripgrep, the
+                // last one of a group decides.
+                "ignore_case" | "case_sensitive" | "smart_case" => {
+                    self.ignore_case = id == "ignore_case";
+                    self.case_sensitive = id == "case_sensitive";
+                    self.smart_case = id == "smart_case";
+                }
+                "with_filename" | "no_filename" => {
+                    self.with_filename = id == "with_filename";
+                    self.no_filename = id == "no_filename";
+                }
+                "line_number" | "no_line_number" => {
+                    self.line_number = id == "line_number";
+                    self.no_line_number = id == "no_line_number";
+                }
+                "heading" | "no_heading" => {
+                    self.heading = id == "heading";
+                    self.no_heading = id == "no_heading";
+                }
+                "color" => self.color = value,
+                // `-p` stands for the three flags it is an alias of.
+                "pretty" => {
+                    self.color = "always".to_string();
+                    (self.heading, self.no_heading) = (true, false);
+                    (self.line_number, self.no_line_number) = (true, false);
+                }
+                "files_only" | "files_without_match" | "count" | "count_matches" | "json" => {
+                    self.files_only = id == "files_only";
+                    self.files_without_match = id == "files_without_match";
+                    self.count = id == "count";
+                    self.count_matches = id == "count_matches";
+                    self.json = id == "json";
+                }
+                "sort" | "sortr" | "sort_files" => {
+                    self.sort = (id == "sort").then(|| value.clone());
+                    self.sortr = (id == "sortr").then_some(value);
+                    self.sort_files = id == "sort_files";
+                }
+                "engine" => {
+                    self.engine = value;
+                    self.pcre2 = false;
+                }
+                "pcre2" => self.pcre2 = true,
+                "context_separator" | "no_context_separator" => {
+                    self.no_context_separator = id == "no_context_separator";
+                }
+                _ => unreachable!("unhandled ordered flag {id}"),
             }
-        }
-        // As in ripgrep, the last of `-i`, `-s` and `-S` decides.
-        if let Some(flag) = case_flag {
-            self.ignore_case = flag == "ignore_case";
-            self.case_sensitive = flag == "case_sensitive";
-            self.smart_case = flag == "smart_case";
         }
     }
 
@@ -1125,19 +1205,14 @@ impl Cli {
     }
 
     fn build_search_opts(&self, pattern: String, resolved: &ResolvedArgs) -> search::SearchOptions {
-        // `-p/--pretty` is ripgrep's alias for --color always --heading -n.
-        let heading = if self.heading || self.pretty {
+        let heading = if self.heading {
             Some(true)
         } else if self.no_heading {
             Some(false)
         } else {
             None
         };
-        let color = if self.pretty {
-            ColorMode::Always
-        } else {
-            ColorMode::from_str_opt(&self.color).unwrap_or(ColorMode::Auto)
-        };
+        let color = ColorMode::from_str_opt(&self.color).unwrap_or(ColorMode::Auto);
         let no_ignore = self.no_ignore || self.unrestricted >= 1;
         let hidden = self.hidden || self.unrestricted >= 2;
         // ripgrep's third `-u` is `--binary`, not `-a/--text`: binary files
@@ -1146,18 +1221,12 @@ impl Cli {
         let binary = self.binary || self.unrestricted >= 3;
         let text = self.text;
 
-        // ripgrep implements `-c`, `--count-matches`, `-l`, `--files-without-match`
-        // and `--files` in a printer that predates `--json` and has no JSON form,
-        // so those flags win outright and the whole invocation produces no JSON —
-        // not even a `summary`. Dropping the flag here rather than only in
+        // ripgrep has no JSON form of `--files`, which lists paths and searches
+        // nothing, so the whole invocation produces no JSON — not even a
+        // `summary`. Dropping the flag here rather than only in
         // `make_output_config` keeps every other `json`-conditional decision
         // (binary handling, match detail) consistent with the printer in use.
-        let json = self.json
-            && !(self.count
-                || self.count_matches
-                || self.files_only
-                || self.files_without_match
-                || self.list_files);
+        let json = self.json && !self.list_files;
 
         search::SearchOptions {
             pattern,
@@ -1199,13 +1268,12 @@ impl Cli {
             quiet: self.quiet,
             no_filename: self.no_filename,
             // ripgrep only turns line numbers on for a terminal, so a piped
-            // stream stays `path:content` for whatever parses it. `--column`,
-            // `--vimgrep` and `-p` all ask for the line number explicitly.
+            // stream stays `path:content` for whatever parses it. `--column`
+            // and `--vimgrep` ask for the line number as well.
             no_line_number: self.no_line_number
                 || !(self.line_number
                     || self.column
                     || self.vimgrep
-                    || self.pretty
                     || crate::output::atty_check()),
             text,
             binary,

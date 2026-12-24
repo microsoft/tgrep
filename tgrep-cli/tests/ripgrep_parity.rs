@@ -2244,9 +2244,10 @@ fn json_bytes_searched_counts_the_file_when_there_is_no_nul() {
 //      $ rg --json -o alpha a.txt
 //      ... two `match` events, {"matches":3,"matched_lines":2}
 //
-// c) `-c`, `--count-matches`, `-l`, `--files-without-match` and `--files` are
-//    handled by printers that predate `--json`, so those flags win outright
-//    and the invocation emits no JSON at all -- not even a `summary`:
+// c) `-c`, `--count-matches`, `-l` and `--files-without-match` are output modes
+//    like `--json`, and the last one given decides. `--files` has no JSON form
+//    in any order. The invocation then emits no JSON at all -- not even a
+//    `summary`:
 //
 //      $ rg --json -c alpha a.txt
 //      2

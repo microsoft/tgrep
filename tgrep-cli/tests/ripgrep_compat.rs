@@ -963,6 +963,88 @@ fn reported_case_flags_use_the_last_occurrence() {
     });
 }
 
+/// As in ripgrep, a flag may be repeated, and the last of several flags that
+/// override each other decides, whichever of them a subcommand separates.
+#[test]
+fn repeated_and_conflicting_flags_use_the_last_occurrence() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "foo\n").unwrap();
+    fs::write(root.join("b.txt"), "foo foo\n").unwrap();
+    fs::write(root.join("c.txt"), "bar\n").unwrap();
+
+    let flat = "a.txt:foo\nb.txt:foo foo\n";
+    let numbered = "a.txt:1:foo\nb.txt:1:foo foo\n";
+    let grouped = "a.txt\nfoo\n\nb.txt\nfoo foo\n";
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        for (first, last, expected) in [
+            ("-n", "-N", flat),
+            ("-N", "-n", numbered),
+            ("-I", "-H", flat),
+            ("-H", "-I", "foo\nfoo foo\n"),
+            ("--heading", "--no-heading", flat),
+            ("--no-heading", "--heading", grouped),
+            ("-p", "--no-heading --color never", numbered),
+            ("-p", "-N --color never", grouped),
+            (
+                "-N --no-heading",
+                "-p --color never",
+                "a.txt\n1:foo\n\nb.txt\n1:foo foo\n",
+            ),
+            ("--color always", "--color never", flat),
+            ("-l", "-c", "a.txt:1\nb.txt:1\n"),
+            ("-c", "-l", "a.txt\nb.txt\n"),
+            ("-l", "--files-without-match", "c.txt\n"),
+            ("--files-without-match", "-l", "a.txt\nb.txt\n"),
+            ("-c", "--count-matches", "a.txt:1\nb.txt:2\n"),
+            ("--count-matches", "-c", "a.txt:1\nb.txt:1\n"),
+            ("--json", "-c", "a.txt:1\nb.txt:1\n"),
+            ("-l --sort path", "--sortr path", "b.txt\na.txt\n"),
+            ("-l --sortr path", "--sort path", "a.txt\nb.txt\n"),
+            ("-l --sortr path", "--sort-files", "a.txt\nb.txt\n"),
+            ("--engine pcre2 -P", "--engine auto", flat),
+            (
+                "-A1 --no-context-separator",
+                "--context-separator =",
+                "a.txt:foo\n=\nb.txt:foo foo\n",
+            ),
+            ("-A1 --context-separator =", "--no-context-separator", flat),
+            // The same flag twice.
+            ("-i -F -w -m 5", "-i -F -w -m 1", flat),
+            ("-r X", "-r Y", "a.txt:Y\nb.txt:Y Y\n"),
+        ] {
+            for command in [None, Some("search")] {
+                let output = tgrep()
+                    .current_dir(&root)
+                    .args(backend)
+                    .args(["--sort", "path"])
+                    .args(first.split(' '))
+                    .args(command)
+                    .args(last.split(' '))
+                    .arg("foo")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    expected,
+                    "{first} {command:?} {last} {marker}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        for flag in ["-c", "--count-matches", "-l", "--files-without-match"] {
+            tgrep()
+                .current_dir(&root)
+                .args(backend)
+                .args([flag, "--json", "foo"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("\"type\":\"summary\""));
+        }
+    });
+}
+
 /// A Rust file and a text file with the same contents, plus the `-l` line
 /// each one prints.
 fn type_fixture() -> (TempDir, std::path::PathBuf, String, String) {

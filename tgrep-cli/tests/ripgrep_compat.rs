@@ -1095,6 +1095,39 @@ fn type_fixture() -> (TempDir, std::path::PathBuf, String, String) {
     (dir, root, rs, txt)
 }
 
+/// `--passthru` and the context flags override each other, as in ripgrep.
+#[test]
+fn passthru_and_context_flags_use_the_last_occurrence() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "1\n2\nfoo\n4\n5\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "x\n").unwrap();
+    let every = "a.txt-1\na.txt-2\na.txt:foo\na.txt-4\na.txt-5\nb.txt-x\n";
+    for (flags, expected) in [
+        (vec!["--passthru"], every),
+        (vec!["-A1", "--passthru"], every),
+        (vec!["-C1", "--passthru"], every),
+        (vec!["-B1", "--passthru", "--passthru"], every),
+        (vec!["--passthru", "-A1"], "a.txt:foo\na.txt-4\n"),
+        (vec!["--passthru", "-B1"], "a.txt-2\na.txt:foo\n"),
+        (vec!["--passthru", "-C1"], "a.txt-2\na.txt:foo\na.txt-4\n"),
+        (vec!["--passthru", "-C0"], "a.txt:foo\n"),
+        // Context given before `--passthru` is dropped for good.
+        (vec!["-B2", "--passthru", "-A1"], "a.txt:foo\na.txt-4\n"),
+        (vec!["-A2", "--passthru", "-A1"], "a.txt:foo\na.txt-4\n"),
+        (vec!["--passthru", "search", "-A1"], "a.txt:foo\na.txt-4\n"),
+        (vec!["-A1", "search", "--passthru"], every),
+    ] {
+        tgrep()
+            .current_dir(dir.path())
+            .args(["--no-index", "--color", "never", "--sort", "path"])
+            .args(&flags)
+            .arg("foo")
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
 /// Check that a content search and `--files` both select `expected`.
 fn assert_selected_files(
     backend: &[&str],

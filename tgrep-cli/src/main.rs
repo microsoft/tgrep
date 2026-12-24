@@ -1457,10 +1457,7 @@ fn run_cli() {
     // applies them in argument order and rejects an unknown -t/-T first.
     if cli.type_list {
         let mut defs = tgrep_core::filetypes::TypeDefs::builtin();
-        if let Err(e) = defs
-            .apply(&cli.type_ops)
-            .and_then(|()| defs.build_selections(&cli.type_ops))
-        {
+        if let Err(e) = defs.apply(&cli.type_ops) {
             eprintln!("tgrep: {e}");
             process::exit(2);
         }

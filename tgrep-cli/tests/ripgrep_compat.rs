@@ -1256,6 +1256,30 @@ fn reported_type_definitions_follow_argument_order() {
     }
 }
 
+/// `-t all` and `-T all` select every type defined up to that point, as in
+/// ripgrep, by way of a scan, an index and a server.
+#[test]
+fn type_all_selects_every_defined_type() {
+    let (dir, root, rs, txt) = type_fixture();
+    fs::write(root.join("a.unknown"), "needle\n").unwrap();
+    let unknown = format!("{}\n", root.join("a.unknown").display());
+    let known = format!("{rs}{txt}");
+    let every = format!("{rs}{txt}{unknown}");
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        for (flags, expected) in [
+            (vec!["-t", "all"], &known),
+            (vec!["-T", "all"], &unknown),
+            (vec!["-T", "all", "-t", "rust"], &rs),
+            (vec!["-t", "all", "-T", "rust"], &txt),
+            (vec!["--type-clear", "txt", "-t", "all"], &rs),
+            (vec!["--type-add", "u:*.unknown", "-t", "all"], &every),
+            (vec!["-T", "all", "--type-add", "u:*.unknown"], &unknown),
+        ] {
+            assert_selected_files(backend, marker, &root, &flags, expected);
+        }
+    });
+}
+
 /// ripgrep rejects an invalid `--type-add` before searching, even one that no
 /// `-t`/`-T` uses, and definitions that nothing selects leave every file in.
 /// A server is not sent unselected definitions, so the client has to reject

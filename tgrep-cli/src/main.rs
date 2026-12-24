@@ -1595,27 +1595,42 @@ impl SearchTarget {
 
         let typed = std::path::Path::new(&self.typed);
         let current = std::env::current_dir().unwrap_or_default();
-        let below_current = typed.strip_prefix(&current).ok().or_else(|| {
+        let current_prefix = typed.ancestors().find(|&path| path == current).or_else(|| {
             // The argument can use another name for the current directory, such
             // as `/tmp/a` for `/private/tmp/a` on macOS.
             let current = std::fs::canonicalize(&current).ok()?;
-            let parent = typed
+            typed
                 .ancestors()
                 .take_while(|path| path.is_absolute())
-                .find(|path| std::fs::canonicalize(path).is_ok_and(|path| path == current))?;
-            typed.strip_prefix(parent).ok()
+                .find(|path| std::fs::canonicalize(path).is_ok_and(|path| path == current))
         });
 
         let mut names = Vec::new();
-        for part in below_current.unwrap_or(typed).components() {
-            match part {
-                Component::CurDir => {}
-                // Splitting `/a/b` at each `/` gives an empty name first.
-                Component::RootDir if names.is_empty() => names.push(String::new()),
-                Component::RootDir => {}
-                part => names.push(part.as_os_str().to_string_lossy().into_owned()),
+        let suffix = if let Some(prefix) = current_prefix {
+            &self.typed[prefix.as_os_str().len()..]
+        } else {
+            match typed.components().next() {
+                Some(Component::Prefix(prefix)) => {
+                    names.push(prefix.as_os_str().to_string_lossy().into_owned());
+                    &self.typed[prefix.as_os_str().len()..]
+                }
+                Some(Component::RootDir) => {
+                    names.push(String::new());
+                    self.typed.as_str()
+                }
+                _ => self.typed.as_str(),
             }
+        };
+        // Path components normalize interior and trailing `.`; the printed
+        // path keeps them, so split the original spelling instead.
+        let mut parts = suffix
+            .split(std::path::is_separator)
+            .filter(|part| !part.is_empty())
+            .peekable();
+        if names.is_empty() && parts.peek() == Some(&".") {
+            parts.next();
         }
+        names.extend(parts.map(str::to_owned));
         names
     }
 

@@ -3664,6 +3664,8 @@ fn globs_are_relative_to_the_current_directory() {
     }
     let absolute = root.join("src").to_str().unwrap().replace('\\', "/");
     let below_absolute = format!("{absolute}/c.rs\n");
+    let absolute_dot = format!("{absolute}/.");
+    let below_absolute_dot = format!("{absolute_dot}/c.rs\n");
     let many_alternates = format!("src/{}*.rs", "{a/b,c/d}/".repeat(20));
 
     with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
@@ -3675,6 +3677,19 @@ fn globs_are_relative_to_the_current_directory() {
                 "src/app/b.rs\nsrc/c.rs\nsrc/src/d.rs\n",
             ),
             ("", &["-g", "src/*.rs"], &["./src"], "./src/c.rs\n"),
+            ("", &["-g", "src/./*.rs"], &["src/."], "src/./c.rs\n"),
+            (
+                "",
+                &["-g", "src/./*.rs"],
+                &[&absolute_dot],
+                &below_absolute_dot,
+            ),
+            (
+                "",
+                &["-g", "src/./app/*.rs"],
+                &["./src/./app"],
+                "./src/./app/b.rs\n",
+            ),
             ("", &["-g", "/src/*.rs"], &["src/"], "src/c.rs\n"),
             ("", &["--iglob", "SRC/*.RS"], &["src"], "src/c.rs\n"),
             ("", &["-g", "src/*.rs"], &[&absolute], &below_absolute),

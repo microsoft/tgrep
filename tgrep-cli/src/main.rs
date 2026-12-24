@@ -1317,7 +1317,8 @@ impl Cli {
             replace: self.replace.clone(),
             passthru: self.passthru,
             stop_on_nonmatch: self.stop_on_nonmatch,
-            column: self.column || self.vimgrep,
+            // `--vimgrep` asks for columns unless `--no-column` declines them.
+            column: self.column || (self.vimgrep && !self.no_column),
             byte_offset: self.byte_offset,
             // ripgrep treats `-M 0` as "no limit", not "omit every line".
             max_columns: self.max_columns.filter(|&limit| limit > 0),

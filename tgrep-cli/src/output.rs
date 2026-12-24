@@ -2,7 +2,6 @@
 ///
 /// Supports heading/flat/JSON/vimgrep formats, color control,
 /// context lines, null separators, and trimming.
-use std::borrow::Cow;
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -126,6 +125,9 @@ pub struct OutputConfig {
     /// Gates the `--` separator: without context, a gap between two matching
     /// lines is the normal case, and ripgrep prints nothing between them.
     pub context: bool,
+    /// `-o/--only-matching`: each row is one match, and its offset is where
+    /// that match starts rather than where its line does.
+    pub only_matching: bool,
     /// `--column`: prefix each matching line with its first match's column.
     pub column: bool,
     /// `-b/--byte-offset`: prefix each line with its 0-based byte offset.
@@ -135,6 +137,9 @@ pub struct OutputConfig {
     /// `--max-columns-preview`: print a truncated preview instead of dropping
     /// an over-long line entirely.
     pub max_columns_preview: bool,
+    /// Whether every match on a line was located, so that the note printed for
+    /// an over-long line can say how many matches it held, as in ripgrep.
+    pub count_omitted_matches: bool,
     /// `--context-separator` / `--no-context-separator`. `None` suppresses it.
     pub context_separator: Option<String>,
     /// Whether the `--` between files is written as soon as a file reports a
@@ -184,10 +189,12 @@ impl Default for OutputConfig {
             no_filename: false,
             no_line_number: false,
             context: false,
+            only_matching: false,
             column: false,
             byte_offset: false,
             max_columns: None,
             max_columns_preview: false,
+            count_omitted_matches: false,
             context_separator: Some("--".to_string()),
             eager_file_separator: false,
             field_match_separator: ":".to_string(),
@@ -315,12 +322,10 @@ impl OutputWriter {
             ColorMode::Never => false,
         };
         let use_heading = match config.heading {
+            // Every `--vimgrep` row names its file, even under `--heading`.
+            _ if config.format == OutputFormat::Vimgrep => false,
             Some(h) => h,
-            None => {
-                is_tty
-                    && config.format != OutputFormat::Flat
-                    && config.format != OutputFormat::Vimgrep
-            }
+            None => is_tty && config.format != OutputFormat::Flat,
         };
         Self {
             config,
@@ -553,37 +558,53 @@ impl OutputWriter {
         }
     }
 
-    /// Apply `-M/--max-columns`, replacing an over-long line with a note.
+    /// Apply `-M/--max-columns`: the note to print instead of an over-long
+    /// line, or `None` if the line is within the limit.
     ///
     /// ripgrep measures the line *including* its terminator, so an 80-byte line
     /// in an LF file is over a limit of 80 but the same text on a final,
     /// unterminated line is not. It also measures the *original* line, so a
     /// preview still reports how many bytes were dropped from the full line. A
     /// suppressed line is still printed, as a placeholder that names whether it
-    /// was a match or context.
-    fn apply_max_columns<'b>(
+    /// was a match or context, or how many matches it held if they were located.
+    ///
+    /// `matched` is the row of a matching line and `spans` its matches inside
+    /// `content`, without those that `--trim` cut off. A `--vimgrep` row of a
+    /// rewritten block holds its own match only, and as in ripgrep its preview
+    /// counts no other.
+    fn omit_long_line(
         &self,
-        content: &'b str,
+        content: &str,
         terminator_len: usize,
-        is_match: bool,
-    ) -> Cow<'b, str> {
-        let Some(limit) = self.config.max_columns else {
-            return Cow::Borrowed(content);
-        };
+        matched: Option<&Match>,
+        spans: &[(usize, usize)],
+    ) -> Option<String> {
+        let limit = self.config.max_columns?;
         if content.len() + terminator_len <= limit {
-            return Cow::Borrowed(content);
+            return None;
         }
-        if self.config.max_columns_preview {
+        let located = matched.filter(|_| self.config.count_omitted_matches);
+        let matches = located.map_or(0, |m| m.spans.len());
+        Some(if self.config.max_columns_preview {
             let cut = floor_boundary(content, limit);
-            return Cow::Owned(format!(
-                "{} [... omitted end of long line]",
-                &content[..cut]
-            ));
-        }
-        Cow::Borrowed(if is_match {
-            "[Omitted long matching line]"
+            let preview = &content[..cut];
+            if matches > 0 {
+                let more = spans.iter().filter(|&&(start, _)| start >= cut).count();
+                let noun = if more == 1 { "match" } else { "matches" };
+                format!("{preview} [... {more} more {noun}]")
+            } else {
+                format!("{preview} [... omitted end of long line]")
+            }
+        } else if let Some(m) = matched {
+            // `-o` prints one match, and a rewritten block's rows do not know
+            // how many it held.
+            if matches > 0 && !self.config.only_matching && m.block.is_none() {
+                format!("[Omitted long line with {matches} matches]")
+            } else {
+                "[Omitted long matching line]".to_string()
+            }
         } else {
-            "[Omitted long context line]"
+            "[Omitted long context line]".to_string()
         })
     }
 
@@ -616,8 +637,11 @@ impl OutputWriter {
             }
             out.push_str(sep);
         }
-        if self.config.column && is_match {
-            out.push_str(&column.unwrap_or(1).to_string());
+        // An inverted match has no column to report.
+        if self.config.column
+            && let Some(column) = column
+        {
+            out.push_str(&column.to_string());
             out.push_str(sep);
         }
         if self.config.byte_offset {
@@ -658,7 +682,8 @@ impl OutputWriter {
             self.ensure_heading(&ctx.file)?;
         }
         let (content, _) = self.trim_adjust(&ctx.content, &[]);
-        let content = self.apply_max_columns(content, ctx.terminator_len, false);
+        let omitted = self.omit_long_line(content, ctx.terminator_len, None, &[]);
+        let content = omitted.as_deref().unwrap_or(content);
         let prefix =
             self.field_prefix(&ctx.file, ctx.line_number, None, ctx.absolute_offset, false);
         writeln!(self.stdout, "{prefix}{content}")?;
@@ -693,28 +718,26 @@ impl OutputWriter {
                 if !self.config.no_filename {
                     self.ensure_heading(&m.file)?;
                 }
-                let clipped = self.apply_max_columns(&content, m.terminator_len, true);
-                // Highlighting only lines up when the text was not clipped.
-                let rendered = if clipped.len() == content.len() {
-                    self.highlight(&content, &spans)
-                } else {
-                    clipped.into_owned()
-                };
+                let rendered = self.render_line(m, &content, &spans);
                 let prefix =
                     self.field_prefix(&m.file, m.line_number, m.column(), m.absolute_offset, true);
                 writeln!(self.stdout, "{prefix}{rendered}")?;
             }
             OutputFormat::Vimgrep => {
                 // ripgrep emits one row per match, not per matching line, so
-                // editors can step through every hit.
-                let rendered = self.highlight(&content, &spans);
-                let file = self.display_path(&m.file);
-                let sep = if self.config.null { "\0" } else { ":" };
-                if m.columns.is_empty() {
-                    writeln!(self.stdout, "{file}{sep}{}:1:{rendered}", m.line_number)?;
+                // editors can step through every hit. An inverted match has no
+                // position, and `-o` has already made a row of each match.
+                let rendered = self.render_line(m, &content, &spans);
+                let single = m.columns.is_empty() || self.config.only_matching;
+                let mut write_row = |column, offset| {
+                    let prefix = self.field_prefix(&m.file, m.line_number, column, offset, true);
+                    writeln!(self.stdout, "{prefix}{rendered}")
+                };
+                if single {
+                    write_row(m.column(), m.absolute_offset)?;
                 } else {
-                    for col in &m.columns {
-                        writeln!(self.stdout, "{file}{sep}{}:{col}:{rendered}", m.line_number)?;
+                    for &column in &m.columns {
+                        write_row(Some(column), m.absolute_offset + column.saturating_sub(1))?;
                     }
                 }
             }
@@ -857,6 +880,13 @@ impl OutputWriter {
             writeln!(self.stdout, "{msg}")?;
         }
         self.stdout.flush()
+    }
+
+    /// The text of a matching line: its note if `-M` omits it, otherwise the
+    /// line with its matches highlighted.
+    fn render_line(&self, m: &Match, content: &str, spans: &[(usize, usize)]) -> String {
+        self.omit_long_line(content, m.terminator_len, Some(m), spans)
+            .unwrap_or_else(|| self.highlight(content, spans))
     }
 
     /// Wrap each matched range in `content` with the match color.

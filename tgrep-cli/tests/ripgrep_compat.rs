@@ -3696,6 +3696,36 @@ fn files_mode_sets_the_exit_code() {
     });
 }
 
+/// A listing that a scan could not complete exits 2, even if it is empty.
+#[cfg(unix)]
+#[test]
+fn files_mode_exits_2_for_an_incomplete_scan() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["some", "none"] {
+        fs::create_dir(root.join(name)).unwrap();
+        std::os::unix::fs::symlink("missing", root.join(name).join("broken")).unwrap();
+    }
+    fs::write(root.join("some/a.txt"), "").unwrap();
+    for (args, code, stdout) in [
+        (vec!["-L", "some"], 2, "some/a.txt\n"),
+        (vec!["-L", "none"], 2, ""),
+        (vec!["-L", "-q", "some"], 0, ""),
+        (vec!["-L", "-q", "none"], 2, ""),
+        // A link that is not followed is not an error.
+        (vec!["some"], 0, "some/a.txt\n"),
+        (vec!["none"], 1, ""),
+    ] {
+        tgrep()
+            .current_dir(root)
+            .args(["--no-index", "--color", "never", "--files"])
+            .args(&args)
+            .assert()
+            .code(code)
+            .stdout(stdout);
+    }
+}
+
 #[test]
 fn files_mode_preserves_single_file_relative_path_for_globs() {
     let dir = setup_fixture();

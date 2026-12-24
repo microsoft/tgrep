@@ -782,6 +782,10 @@ pub fn list_files(root: &Path, index_path: Option<&Path>, opts: &SearchOptions) 
         .files
         .iter()
         .map(|path| walker::display_relative(path.strip_prefix(&root).unwrap_or(path)));
+    // Set before writing, because a closed pipe ends the listing early.
+    if walk.skipped_error > 0 {
+        crate::ERRORED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let listed = write_indexed_file_paths(
         &root,
         &root,

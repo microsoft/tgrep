@@ -918,7 +918,12 @@ fn terminal_before(daemon: &Daemon, operation: &Value, deadline: Instant) -> Val
                 Instant::now() < deadline,
                 "operation did not complete: {record}; view diagnostic: {}",
                 diagnostics::operation_context(&record, |view| {
-                    diagnostics::view_status_before(daemon, view, deadline)
+                    // The wait budget is already spent; allow the diagnostic its own.
+                    diagnostics::view_status_before(
+                        daemon,
+                        view,
+                        Instant::now() + Duration::from_secs(5),
+                    )
                 })
             ),
         }

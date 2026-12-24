@@ -212,6 +212,43 @@ fn measure(
     survey: &Survey<'_>,
     barrier: Option<&str>,
 ) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match measure_once(
+            daemon,
+            claim,
+            sequence,
+            method,
+            request.clone(),
+            survey,
+            barrier,
+        ) {
+            Ok(measured) => return measured,
+            // Catalog contention fails the operation before it commits; a
+            // client resubmits it with a new token.
+            Err(failed)
+                if failed["error"]["category"] == "busy"
+                    && failed["error"]["reason_code"] == "catalog-io"
+                    && failed["error"]["retryable"] == true
+                    && failed["committed_state"] == "not-committed"
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(failed) => panic!("{method} did not complete: {failed}"),
+        }
+    }
+}
+
+fn measure_once(
+    daemon: &Daemon,
+    claim: &OwnerClaim,
+    sequence: &mut u64,
+    method: &str,
+    request: Value,
+    survey: &Survey<'_>,
+    barrier: Option<&str>,
+) -> Result<Value, Value> {
     let hook = barrier
         .map(|point| super::faults::pause_for_operation(daemon, point, &token(claim, *sequence)));
     let started = Instant::now();
@@ -263,8 +300,10 @@ fn measure(
             after["state"].as_str(),
             Some("completed" | "failed" | "cancelled")
         ) {
-            assert_eq!(after["state"], "completed", "{after}");
-            return json!({
+            if after["state"] != "completed" {
+                return Err(after);
+            }
+            return Ok(json!({
                 "method":method,"end_to_end_observed_us":micros(started),
                 "injected_barrier":barrier,"barrier_reached":barrier_reached,
                 "preparing_query_batches":preparing_batches,
@@ -272,7 +311,7 @@ fn measure(
                 "publication":publication(daemon,&after["result"]),
                 "collection":if method=="collections.start" {after["result"].clone()} else {Value::Null},
                 "observations":observations.finish()
-            });
+            }));
         }
         assert!(started.elapsed() < Duration::from_secs(60), "{after}");
         thread::sleep(Duration::from_millis(5));

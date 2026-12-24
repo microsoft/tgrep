@@ -221,27 +221,40 @@ impl Session {
 
     fn request(&self, method: &str, params: Value, read_response: bool) -> Option<Value> {
         let address = format!("127.0.0.1:{}", self.marker["port"].as_u64().unwrap());
-        let mut stream = TcpStream::connect_timeout(&address.parse().unwrap(), DEADLINE).unwrap();
-        stream.set_read_timeout(Some(DEADLINE)).unwrap();
-        stream.set_write_timeout(Some(DEADLINE)).unwrap();
-        writeln!(
-            stream,
-            "{}",
-            json!({
-                "jsonrpc":"2.0","protocol":1,"instance":self.marker["instance"],
-                "repository":self.marker["repository"],"id":1,"method":method,"params":params
-            })
-        )
-        .unwrap();
-        if !read_response {
-            return None;
+        let started = Instant::now();
+        loop {
+            let mut stream =
+                TcpStream::connect_timeout(&address.parse().unwrap(), DEADLINE).unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            stream.set_write_timeout(Some(DEADLINE)).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({
+                    "jsonrpc":"2.0","protocol":1,"instance":self.marker["instance"],
+                    "repository":self.marker["repository"],"id":1,"method":method,"params":params
+                })
+            )
+            .unwrap();
+            if !read_response {
+                return None;
+            }
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            // Admission rejects work when the bounded lifecycle queue is full
+            // before reading any state; lease tokens make the retry idempotent.
+            if response["error"]["code"] == -32001
+                && response["error"]["message"] == "shared request queue full; retry or scan"
+                && started.elapsed() < DEADLINE
+            {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(response["result"]["instance"], self.marker["instance"]);
+            return Some(response["result"].clone());
         }
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert!(response.get("error").is_none(), "{response}");
-        assert_eq!(response["result"]["instance"], self.marker["instance"]);
-        Some(response["result"].clone())
     }
 
     fn detach(&self) -> Value {

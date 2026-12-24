@@ -135,19 +135,23 @@ pub fn below(names: &[String], globs: &[String], case_insensitive: bool) -> Resu
             Some(pattern) => (pattern, "/"),
             None => (pattern, ""),
         };
-        // Without another `/`, a glob matches a name at any depth.
-        if !pattern.contains('/') || glob.starts_with('#') {
+        // Without another `/`, a glob matches a name at any depth. But one
+        // that starts above the search root can go on below it if it has a
+        // class that matches a `/`, such as `src[!a]*.rs`.
+        if !pattern.contains(['/', '[']) || glob.starts_with('#') {
             rewritten.push(glob.to_string());
             continue;
         }
-        let before = rewritten.len();
-        for pattern in expand_alternates(pattern.strip_prefix('/').unwrap_or(pattern)) {
-            for rest in after_names(names, &pattern, case_insensitive)? {
-                rewritten.push(format!("{negation}/{rest}{directory}"));
-            }
-        }
-        if rewritten.len() == before && negation.is_empty() {
+        let pattern = match pattern.strip_prefix('/') {
+            None if !pattern.contains('/') => format!("/**/{pattern}"),
+            rest => format!("/{}", rest.unwrap_or(pattern)),
+        };
+        let rests = after_names(names, &pattern, case_insensitive)?;
+        if rests.is_empty() && negation.is_empty() {
             rewritten.push(NO_FILE.to_string());
+        }
+        for rest in rests {
+            rewritten.push(format!("{negation}/{rest}{directory}"));
         }
     }
     Ok(rewritten)
@@ -156,74 +160,101 @@ pub fn below(names: &[String], globs: &[String], case_insensitive: bool) -> Resu
 /// What is left of `pattern` to match below the directories in `names`. A `**`
 /// can match any number of them, which leaves more than one possibility.
 fn after_names(names: &[String], pattern: &str, case_insensitive: bool) -> Result<Vec<String>> {
-    let parts: Vec<&str> = pattern.split('/').collect();
-    let mut positions = std::collections::BTreeSet::from([0]);
-    for name in names {
-        let mut next = std::collections::BTreeSet::new();
-        for mut at in positions {
-            while parts.get(at) == Some(&"**") {
-                next.insert(at);
-                at += 1;
-            }
-            if let Some(part) = parts.get(at)
-                && globset::GlobBuilder::new(part)
-                    .literal_separator(true)
-                    .case_insensitive(case_insensitive)
-                    .build()?
-                    .compile_matcher()
-                    .is_match(name)
-            {
-                next.insert(at + 1);
-            }
+    let path = format!("/{}/", names.join("/"));
+    let mut rests = Vec::new();
+    for (start, rest) in cuts(tokens(pattern)) {
+        if !rest.is_empty()
+            && !rests.contains(&rest)
+            && globset::GlobBuilder::new(&start)
+                .literal_separator(true)
+                .case_insensitive(case_insensitive)
+                .build()?
+                .compile_matcher()
+                .is_match(&path)
+        {
+            rests.push(rest);
         }
-        positions = next;
     }
-    Ok(positions
-        .into_iter()
-        .filter(|&at| at < parts.len())
-        .map(|at| parts[at..].join("/"))
-        .collect())
+    Ok(rests)
 }
 
-/// Expand the alternates that contain a `/`: `{a/b,c}/d` is `a/b/d` or `c/d`.
-fn expand_alternates(pattern: &str) -> Vec<String> {
-    let (mut depth, mut commas, mut has_slash, mut class) = (0, Vec::new(), false, None);
-    for (at, c) in pattern.char_indices() {
-        match c {
-            // A `]` that comes first belongs to the class.
-            ']' if class.is_some_and(|start| !matches!(&pattern[start..at], "[" | "[!" | "[^")) => {
-                class = None;
+/// Split a glob into characters and whole classes such as `[!a-z]`.
+fn tokens(mut glob: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    while let Some(first) = glob.chars().next() {
+        let length = match first {
+            '[' => glob
+                .match_indices(']')
+                .map(|(at, _)| at + 1)
+                // A `]` that comes first belongs to the class.
+                .find(|&end| !matches!(&glob[..end], "[]" | "[!]" | "[^]"))
+                .unwrap_or(glob.len()),
+            _ => first.len_utf8(),
+        };
+        let (token, rest) = glob.split_at(length);
+        tokens.push(token);
+        glob = rest;
+    }
+    tokens
+}
+
+/// Cut a glob behind each token that can match a `/`. The first part has to
+/// match the directories above the search root, the second one is the rest.
+///
+/// A cut in an alternate leaves out the others: `{a/b,c}/d` gives `{a/}` and
+/// `{b}/d`, besides `{a/b,c}/` and `d`. So there is one cut per token at most.
+fn cuts(mut tokens: Vec<&str>) -> Vec<(String, String)> {
+    // This matches the same, but has a `/` behind the `**`.
+    if tokens.ends_with(&["/", "*", "*"]) {
+        tokens.extend(["/", "*"]);
+    }
+    let mut cuts = Vec::new();
+    let (mut at, mut name) = (0, 0);
+    while at < tokens.len() {
+        let next = at + 1;
+        match tokens[at] {
+            "/" => {
+                // A `**` can go on behind the cut.
+                let is_recursive = tokens[name..at] == ["*", "*"];
+                let rest = if is_recursive { name } else { next };
+                cuts.push((tokens[..next].concat(), tokens[rest..].concat()));
+                name = next;
             }
-            _ if class.is_some() => {}
-            '[' => class = Some(at),
-            '{' => {
-                if depth == 0 {
-                    (commas, has_slash) = (vec![at], false);
+            "{" => {
+                let mut depth = 0;
+                let mut is_nested = |token: &&str| {
+                    match *token {
+                        "{" => depth += 1,
+                        "}" => depth -= 1,
+                        _ => {}
+                    }
+                    depth > 0
+                };
+                let length = tokens[at..].iter().take_while(|t| is_nested(t)).count();
+                let end = at + length;
+                for alternate in tokens[next..end].split(|t| !is_nested(t) && *t == ",") {
+                    for (start, rest) in self::cuts(alternate.to_vec()) {
+                        cuts.push((
+                            format!("{}{start}}}", tokens[..next].concat()),
+                            format!("{{{rest}{}", tokens[end..].concat()),
+                        ));
+                    }
                 }
-                depth += 1;
+                at = end;
             }
-            ',' if depth == 1 => commas.push(at),
-            '/' if depth > 0 => has_slash = true,
-            '}' => {
-                depth -= 1;
-                if depth == 0 && has_slash {
-                    commas.push(at);
-                    return commas
-                        .windows(2)
-                        .map(|ends| &pattern[ends[0] + 1..ends[1]])
-                        // Like an empty alternate in any other glob.
-                        .filter(|alternate| !alternate.is_empty())
-                        .flat_map(|alternate| {
-                            let (start, end) = (&pattern[..commas[0]], &pattern[at + 1..]);
-                            expand_alternates(&format!("{start}{alternate}{end}"))
-                        })
-                        .collect();
-                }
+            // Behind a class, `**` is the same as `*`. The empty alternate
+            // keeps it that way at the start of the rest.
+            class if class.starts_with('[') => {
+                cuts.push((
+                    tokens[..next].concat(),
+                    format!("{{}}{}", tokens[next..].concat()),
+                ));
             }
             _ => {}
         }
+        at += 1;
     }
-    vec![pattern.to_string()]
+    cuts
 }
 
 #[cfg(test)]
@@ -336,8 +367,8 @@ mod tests {
             (&[][..], "src/*.rs", &["src/*.rs"][..]),
             (&["src"], "src/*.rs", &["/*.rs"]),
             (&["src"], "/src/app/", &["/app/"]),
-            (&["src"], "!src/app/**", &["!/app/**"]),
-            (&["src", "app"], "src/**", &["/**"]),
+            (&["src"], "!src/app/**", &["!/app/**/*"]),
+            (&["src", "app"], "src/**", &["/**/*"]),
             (&["src"], r"src\app\*.rs", &["/app/*.rs"]),
             // A glob without a `/` matches a name at any depth.
             (&["src"], "*.rs", &["*.rs"]),
@@ -346,15 +377,16 @@ mod tests {
             // `**` can stop in front of the search root or go on below it.
             (&["src"], "**/src/*.rs", &["/**/src/*.rs", "/*.rs"]),
             (&["a", "b"], "a/**/c", &["/**/c"]),
+            (&["src"], "/**", &["/**/*"]),
             // The names can be matched by wildcards, classes and alternates.
             (&["src"], "s*/a.rs", &["/a.rs"]),
             (&["src"], "[!a-r]rc/a.rs", &["/a.rs"]),
             (&["src"], "{lib,src}/{a,b}.rs", &["/{a,b}.rs"]),
-            (
-                &["src"],
-                "{lib,src/{a,b/c}}/*.rs",
-                &["/a/*.rs", "/b/c/*.rs"],
-            ),
+            (&["src"], "{lib,src/{a,b/c}}/*.rs", &["/{{a,b/c}}/*.rs"]),
+            (&["src", "b"], "{lib,src/{a,b/c}}/*.rs", &["/{{c}}/*.rs"]),
+            // A class can match a `/`.
+            (&["src"], "[s/]rc[]/]*.rs", &["/{}*.rs"]),
+            (&["src"], "src[!a]*.rs", &["/**/src[!a]*.rs", "/{}*.rs"]),
             // An argument is matched as typed.
             (&["..", "lib"], "../lib/*.rs", &["/*.rs"]),
             (&["", "tmp", "lib"], "/tmp/lib/*.rs", &[NO_FILE]),
@@ -381,11 +413,12 @@ mod tests {
     #[test]
     fn rewritten_globs_select_the_same_files() {
         let names = ["a", "b"];
-        let parts = ["**", "a", "*b", "[!a]", "{a,b}", "{a/b,b}"];
+        let parts = ["**", "a", "*b", "[!a]", "{a,b}", "{a/b,b}", "{a/**,b}"];
         let mut globs = Vec::new();
         for first in parts {
             for second in parts {
                 globs.push(format!("{first}/{second}"));
+                globs.push(format!("{first}[/b]{second}"));
                 for third in parts {
                     globs.push(format!("{first}/{second}/{third}"));
                 }

@@ -220,7 +220,8 @@ Rules of thumb for agents:
   avoids regex-escaping mistakes.
 - **Narrow with `-t` or `-g`** before adding `-m`. Both keep compatible indexes
   in use; globs filter the indexed corpus rather than reinclude ignored files.
-  `-m` only trims output.
+  `-m` only trims output. A glob that contains a `/` is relative to the current
+  directory, not to the path being searched.
 - **Use `-l` first** on a broad query, then search the specific files. This
   keeps output small.
 - **Use `-C 2` or `-C 3`** when you need to read the surrounding code.

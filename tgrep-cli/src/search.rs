@@ -49,6 +49,8 @@ pub struct SearchOptions {
     pub stats: bool,
     pub no_index: bool,
     pub shared: bool,
+    /// `-g` and `--iglob`, relative to the search root. Set per path argument,
+    /// see [`crate::glob_filter::below`].
     pub glob: Vec<String>,
     pub iglob: Vec<String>,
     pub glob_case_insensitive: bool,

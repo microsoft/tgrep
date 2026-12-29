@@ -34,6 +34,8 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::ParallelSliceMut;
+
 use crate::ondisk::{
     self, LOOKUP_WRITE_CHUNK_ENTRIES, LookupEntry, POSTING_WRITE_CHUNK_ENTRIES, PostingEntry,
     flush_lookup_entries, write_lookup_entry, write_posting_entries,
@@ -242,7 +244,7 @@ impl ExternalSorter {
     fn sort_arena(&mut self) -> Result<()> {
         sort_controlled(
             &mut self.arena,
-            |entry| (entry.trigram, entry.entry.file_id),
+            |entry| (u64::from(entry.trigram) << 32) | u64::from(entry.entry.file_id),
             &self.output,
         )
     }
@@ -381,13 +383,19 @@ impl ExternalSorter {
     }
 }
 
-fn sort_controlled<T: Copy, K: Ord>(
+pub(crate) const PAR_SORT_THRESHOLD: usize = 4096;
+
+fn sort_controlled<T: Copy + Send, K: Ord + Send>(
     values: &mut Vec<T>,
-    key: impl Fn(&T) -> K,
+    key: impl Fn(&T) -> K + Sync,
     output: &crate::output::Output,
 ) -> Result<()> {
     let Some(permit) = output.control() else {
-        values.sort_unstable_by_key(key);
+        if values.len() >= PAR_SORT_THRESHOLD {
+            values.par_sort_unstable_by_key(key);
+        } else {
+            values.sort_unstable_by_key(key);
+        }
         return Ok(());
     };
     const CHUNK: usize = 4096;
@@ -1220,6 +1228,38 @@ mod tests {
                 vec![trigram / 4],
                 "postings mismatch for trigram {trigram}"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_sort_matches_sequential_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = crate::output::Output::legacy(tmp.path());
+        for count in [0usize, 1, 64, 4095, 4096, 20_000] {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (count as u64);
+            let mut data: Vec<TrigramPosting> = (0..count)
+                .map(|i| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let trigram = ((state >> 32) as u32) & 0x00FF_FFFF;
+                    let file_id = (i as u32) ^ ((state >> 16) as u32 & 0xFF);
+                    posting(trigram, file_id)
+                })
+                .collect();
+            let mut expected = data.clone();
+            expected.sort_unstable_by_key(|entry| (entry.trigram, entry.entry.file_id));
+            sort_controlled(
+                &mut data,
+                |entry| (u64::from(entry.trigram) << 32) | u64::from(entry.entry.file_id),
+                &output,
+            )
+            .unwrap();
+            let got_keys: Vec<(u32, u32)> =
+                data.iter().map(|p| (p.trigram, p.entry.file_id)).collect();
+            let exp_keys: Vec<(u32, u32)> = expected
+                .iter()
+                .map(|p| (p.trigram, p.entry.file_id))
+                .collect();
+            assert_eq!(got_keys, exp_keys, "mismatch for count={count}");
         }
     }
 }

@@ -7364,6 +7364,30 @@ fn multiline_matches_across_lines() {
 }
 
 #[test]
+fn multiline_invert_excludes_each_line_of_a_match() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("span.txt");
+    for (text, pattern, expected) in [
+        (
+            "a\nstart\nmiddle\nend\n",
+            r"start\nmiddle\n",
+            "1:a\n4:end\n",
+        ),
+        // The search resumes on the next line, so `middle\nend` is not a match.
+        ("start middle\nend\n", r"start|middle\nend", "2:end\n"),
+        ("start\r\nend\r\n", "start$", "2:end\n"),
+    ] {
+        fs::write(&file, text).unwrap();
+        tgrep()
+            .args(["--no-index", "--crlf", "-nUvI", pattern])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
+#[test]
 fn multiline_alone_does_not_make_dot_match_newline() {
     let dir = setup_multiline_fixture();
     // ripgrep requires --multiline-dotall for this; -U alone must not match.

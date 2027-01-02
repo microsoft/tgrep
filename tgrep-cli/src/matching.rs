@@ -1685,9 +1685,31 @@ fn collect_hits(
     let max = opts.max_count;
 
     if opts.invert_match {
+        let multiline = opts.multiline && matcher.can_match_newline();
+        // Like ripgrep, drop every line a match touches, then search again from
+        // the start of the next line. `found` is the first and last byte of the
+        // latest match.
+        let mut searching = multiline;
+        let mut found: Option<(usize, usize)> = None;
         let mut out = Vec::new();
         for i in 0..index.line_count() {
-            if !matcher.is_match(index.line_text(i))? {
+            let (start, next) = (index.line_start(i), index.line_start(i + 1));
+            if searching && found.is_none_or(|(_, last)| last < start) {
+                found = matcher
+                    .find_first_span(&content[start..])?
+                    .map(|(s, e)| (start + s, start + e.saturating_sub(1).max(s)));
+                searching = found.is_some();
+            }
+            // An empty match can sit at the end of an unterminated last line.
+            let unterminated = next == content.len() && !content.ends_with('\n');
+            let mut matched = found.is_some_and(|(first, _)| first < next || unterminated);
+            // The search above sees a trailing `\r` that `line_text` strips, so
+            // such a line is also tested on its own.
+            let has_cr = || content.as_bytes().get(index.line_end(i)) == Some(&b'\r');
+            if !matched && (!multiline || has_cr()) {
+                matched = matcher.is_match(index.line_text(i))?;
+            }
+            if !matched {
                 out.push(LineHit {
                     idx: i,
                     spans: Vec::new(),

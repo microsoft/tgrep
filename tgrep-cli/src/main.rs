@@ -861,7 +861,7 @@ enum Command {
 }
 
 /// Flags whose relative order changes the result, by clap id.
-const ORDERED_ARGS: [&str; 29] = [
+const ORDERED_ARGS: [&str; 33] = [
     "regexp",
     "pattern_file",
     "file_type",
@@ -891,6 +891,10 @@ const ORDERED_ARGS: [&str; 29] = [
     "pcre2",
     "context_separator",
     "no_context_separator",
+    "after_context",
+    "before_context",
+    "context",
+    "passthru",
 ];
 
 /// Push `(scope, index, id, value)` for every command-line occurrence of an
@@ -1035,6 +1039,9 @@ impl Cli {
         self.type_not.clear();
         self.type_add.clear();
         self.type_clear.clear();
+        // Only the last occurrence of each of these is recorded, and its value
+        // is the one clap kept.
+        let (after, before, context) = (self.after_context, self.before_context, self.context);
         for (_, _, id, value) in found {
             match id {
                 "regexp" => {
@@ -1107,6 +1114,15 @@ impl Cli {
                 "context_separator" | "no_context_separator" => {
                     self.no_context_separator = id == "no_context_separator";
                 }
+                // `--passthru` drops the context given before it, and any
+                // context after it turns it off again.
+                "passthru" => {
+                    self.passthru = true;
+                    (self.after_context, self.before_context, self.context) = (None, None, None);
+                }
+                "after_context" => (self.after_context, self.passthru) = (after, false),
+                "before_context" => (self.before_context, self.passthru) = (before, false),
+                "context" => (self.context, self.passthru) = (context, false),
                 _ => unreachable!("unhandled ordered flag {id}"),
             }
         }

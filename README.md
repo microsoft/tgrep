@@ -475,7 +475,7 @@ called with others.
 | `--regex-size-limit <SIZE>` | Cap the compiled regex size (`K`/`M`/`G` suffixes) |
 | `--dfa-size-limit <SIZE>` | Cap the regex DFA cache size |
 | `-r, --replace <TEXT>` | Replace each match; `$1`/`${name}` expand capture groups |
-| `--passthru` | Print every line, matching or not |
+| `--passthru` | Print every line, matching or not; overrides `-A`/`-B`/`-C` and is overridden by them, the last one wins |
 | `--stop-on-nonmatch` | Stop searching a file at its first non-matching line |
 
 `--engine auto` (the default) uses Rust's `regex` crate, with fallback to

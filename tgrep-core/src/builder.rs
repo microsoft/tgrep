@@ -2110,11 +2110,14 @@ fn write_index_v2_from_postings(
     file_id_map: &[(u32, String)],
     postings: &mut [TrigramPosting],
 ) -> Result<()> {
-    postings.sort_unstable_by(|a, b| {
-        a.trigram
-            .cmp(&b.trigram)
-            .then_with(|| a.entry.file_id.cmp(&b.entry.file_id))
-    });
+    if postings.len() >= external::PAR_SORT_THRESHOLD {
+        postings.par_sort_unstable_by_key(|p| {
+            (u64::from(p.trigram) << 32) | u64::from(p.entry.file_id)
+        });
+    } else {
+        postings
+            .sort_unstable_by_key(|p| (u64::from(p.trigram) << 32) | u64::from(p.entry.file_id));
+    }
     let trigram_count = count_sorted_trigrams(postings);
     crate::diagnostic!(
         "Writing index ({} trigrams, {} files)...",

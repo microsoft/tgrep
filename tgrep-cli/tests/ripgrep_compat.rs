@@ -2597,6 +2597,12 @@ fn stats_count_matches_independently_of_count_and_file_output() {
             (vec!["-c", "-m", "1"], (2, 1), Some("1")),
             (vec!["--count-matches", "-m", "1"], (2, 1), Some("2")),
             (vec!["-l", "-m", "1"], (2, 1), None),
+            (
+                vec!["--count-matches", "-m", "1", "-A", "2"],
+                (3, 2),
+                Some("3"),
+            ),
+            (vec!["-l", "-m", "1", "-A", "2"], (3, 2), None),
         ] {
             let output = tgrep()
                 .args(backend)
@@ -5465,6 +5471,99 @@ fn after_context_short_flag() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("fn main() {"));
     assert!(stdout.contains("println!"));
+}
+
+#[test]
+fn max_count_keeps_matches_in_final_after_context() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("matches.txt");
+    fs::write(&path, "before\nhit hit\nhit\nskip\nhit\n").unwrap();
+
+    tgrep()
+        .args(["--no-index", "-n", "-m1", "-C2", "hit"])
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout("1-before\n2:hit hit\n3:hit\n4-skip\n");
+}
+
+#[test]
+fn max_count_keeps_replacements_with_matches_in_final_after_context() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("testdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "hit1 hit2\nhit3\nskip\nhit4\n").unwrap();
+
+    with_stats_backends(&root, &dir.path().join("idx"), |backend, marker| {
+        let run = |flags: &[&str]| {
+            let output = tgrep()
+                .args(backend)
+                .args(["--stats", "-m1", "-A2", "-r", "<$0>"])
+                .args(flags)
+                .arg(r"hit\d")
+                .arg(&root)
+                .assert()
+                .success()
+                .stderr(predicate::str::contains(marker))
+                .get_output()
+                .stdout
+                .clone();
+            String::from_utf8(output).unwrap()
+        };
+        assert_eq!(
+            run(&["-n", "--no-filename"]),
+            "1:<hit1> <hit2>\n2:<hit3>\n3-skip\n",
+            "{marker}"
+        );
+
+        let stdout = run(&["--json"]);
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let lines: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "match" || row["type"] == "context")
+            .map(|row| {
+                let data = &row["data"];
+                let hits: Vec<_> = data["submatches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| (&hit["match"]["text"], &hit["replacement"]["text"]))
+                    .collect();
+                serde_json::json!([row["type"], data["line_number"], hits])
+            })
+            .collect();
+        assert_eq!(
+            serde_json::json!(lines),
+            serde_json::json!([
+                ["match", 1, [["hit1", "<hit1>"], ["hit2", "<hit2>"]]],
+                ["match", 2, [["hit3", "<hit3>"]]],
+                ["context", 3, []],
+            ]),
+            "{marker}"
+        );
+        let summary = rows.iter().find(|row| row["type"] == "summary").unwrap();
+        let stats = &summary["data"]["stats"];
+        assert_eq!(stats["matches"], 3, "{marker}");
+        assert_eq!(stats["matched_lines"], 2, "{marker}");
+    });
+}
+
+#[test]
+fn multiline_max_count_matches_cr_in_final_after_context() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("matches.txt");
+    fs::write(&path, "hit\r\nhit\r\nx\r\nhit\r\n").unwrap();
+
+    // Here `.` matches only the `\r`, which `-U` keeps in the searched text.
+    tgrep()
+        .args(["--no-index", "-n", "-U", "-m1", "-A2", "hit."])
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout("1:hit\n2:hit\n3-x\n");
 }
 
 #[test]

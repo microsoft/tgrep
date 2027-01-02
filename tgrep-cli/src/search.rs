@@ -460,16 +460,17 @@ impl SearchOptions {
     }
 
     fn match_options(&self) -> crate::matching::MatchOptions {
+        let outcome_only = self.quiet || self.files_without_match;
         crate::matching::MatchOptions {
             invert_match: self.invert_match,
             multiline: self.multiline,
             only_matching: self.effective_only_matching(),
             match_context: self.match_context,
             before_context: self.before_ctx(),
-            after_context: self.after_ctx(),
+            after_context: if outcome_only { 0 } else { self.after_ctx() },
             // `-q` and `--files-without-match` only need to know whether the
             // file matched at all, so stop at the first hit.
-            max_count: if self.quiet || self.files_without_match {
+            max_count: if outcome_only {
                 Some(1)
             } else {
                 self.max_count
@@ -1406,8 +1407,10 @@ fn server_search_request(
     }
 
     // Context lines are pure presentation; requesting them while counting would
-    // stream rows the count path has to filter back out.
+    // stream rows the count path has to filter back out. With a match limit,
+    // matches in the final after-context window count too.
     let wants_context = !(opts.count || opts.count_matches || opts.files_only || opts.quiet);
+    let wants_after = wants_context || opts.max_count.is_some();
 
     // Spans and columns are the bulk of a reply — a nested array for every
     // match — and most searches never read them. Asking for them only when
@@ -1438,7 +1441,7 @@ fn server_search_request(
             "type_clear": type_clear,
             "invert_match": opts.invert_match,
             "only_matching": opts.effective_only_matching(),
-            "after_context": if wants_context { opts.after_ctx() } else { 0 },
+            "after_context": if wants_after { opts.match_options().after_context } else { 0 },
             "before_context": if wants_context { opts.before_ctx() } else { 0 },
             "multiline": opts.multiline,
             "multiline_dotall": opts.dotall(),

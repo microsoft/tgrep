@@ -435,7 +435,7 @@ called with others.
 | `--type-add <SPEC>` | Add/extend a type, e.g. `--type-add 'web:*.html'` |
 | `--type-clear <TYPE>` | Remove a type's definitions given before it |
 | `--type-list` | Print all supported file types (reflects `--type-add`/`--type-clear`) |
-| `--files` | List admitted paths without content checks; includes binary files |
+| `--files` | List admitted paths without content checks; includes binary files. Exits 1 if there are none, 2 after an error |
 | `-A, --after-context <N>` | Lines of context after match |
 | `-B, --before-context <N>` | Lines of context before match |
 | `-C, --context <N>` | Lines of context before and after |

@@ -430,7 +430,7 @@ called with others.
 | `-g, --glob <GLOB>` | Filter files by glob pattern, case-sensitive (repeatable); overrides `-t`/`-T` |
 | `--iglob <GLOB>` | Case-insensitive glob filter (repeatable) |
 | `--glob-case-insensitive` | Treat all `-g` globs as case-insensitive |
-| `-t, --type <TYPE>` | Filter by file type (`rust`, `py`, `js`, …; repeatable) |
+| `-t, --type <TYPE>` | Filter by file type (`rust`, `py`, `js`, …; repeatable). `all` stands for every type, also with `-T` |
 | `-T, --type-not <TYPE>` | Exclude a file type (repeatable); the last `-t`/`-T` matching a file wins |
 | `--type-add <SPEC>` | Add/extend a type, e.g. `--type-add 'web:*.html'` |
 | `--type-clear <TYPE>` | Remove a type's definitions given before it |

@@ -635,6 +635,13 @@ tgrep matches ripgrep's context-dependent defaults rather than fixed ones:
 on an admitted line are reported. With `-U`, the unit is a contiguous block
 of lines covered by matches, so a multiline match is not cut short.
 
+As in ripgrep, lines in the after-context of the last admitted line are
+reported and counted as matches if they match, so `-m` with `-A` or `-C` can
+give more matching lines than the limit. They do not extend the context. This
+does not apply to a pattern that runs on `fancy-regex` (`-P`, lookaround or
+backreferences), `--passthru`, `--stop-on-nonmatch`, or `-U` with a pattern
+that can match a line end or has an anchor such as `^` or `$`.
+
 tgrep reads a whole-file buffer even with `-m`; its `bytes_searched` statistic
 can therefore exceed ripgrep's.
 

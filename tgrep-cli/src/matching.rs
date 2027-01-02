@@ -1075,6 +1075,7 @@ pub struct FileMatches<'a> {
     index: LineIndex<'a>,
     hits: Vec<LineHit>,
     match_totals: (u64, u64),
+    context_hit_count: usize,
     /// `-U --replace` blocks, which replace `hits` when rendering. Empty when
     /// matches print line by line.
     blocks: Vec<ReplaceBlock>,
@@ -1088,7 +1089,15 @@ impl<'a> FileMatches<'a> {
         let index = LineIndex::new(content);
         let mut blocks = Vec::new();
         let mut replacements = Vec::new();
-        let (hits, match_totals) = if opts.max_count == Some(0) {
+        let json_replacement = opts.replace.as_deref().filter(|_| opts.report_replacements);
+        // Ripgrep still looks for matches in the fixed after-context of the
+        // last admitted line.
+        let checks_after_context = opts.after_context > 0
+            && !opts.stop_on_nonmatch
+            && !opts.passthru
+            && matches!(matcher, SearchMatcher::Standard { .. })
+            && (!opts.multiline || !matcher.can_match_newline());
+        let (mut hits, mut match_totals) = if opts.max_count == Some(0) {
             (Vec::new(), (0, 0))
         } else if opts.multiline && !opts.invert_match {
             // Count original matches after the search limit, but before
@@ -1101,7 +1110,14 @@ impl<'a> FileMatches<'a> {
             {
                 spans.pop();
             }
-            let spans = limit_to_line_blocks(&index, &spans, opts.max_count);
+            let found = spans;
+            let mut spans = limit_to_line_blocks(&index, &found, opts.max_count);
+            if checks_after_context && let Some(&(start, _)) = spans.last() {
+                // These matches stay on one line, so the start line is enough.
+                let end = index.line_of(start).saturating_add(opts.after_context);
+                let rest = found[spans.len()..].iter();
+                spans.extend(rest.take_while(|&&(start, _)| index.line_of(start) <= end));
+            }
             let hits = group_spans_by_line(&index, &spans);
             let totals = (spans.len() as u64, hits.len() as u64);
             // `captures_iter` finds the same matches as `find_spans`, and
@@ -1133,7 +1149,7 @@ impl<'a> FileMatches<'a> {
                 hits.iter().map(|h| h.spans.len() as u64).sum(),
                 hits.len() as u64,
             );
-            if let Some(rep) = opts.replace.as_deref().filter(|_| opts.report_replacements) {
+            if let Some(rep) = json_replacement {
                 replacements = hits
                     .iter()
                     .map(|hit| {
@@ -1143,10 +1159,40 @@ impl<'a> FileMatches<'a> {
             }
             (hits, totals)
         };
+        let context_hit_count = match opts.max_count {
+            Some(max) if checks_after_context => hits.len().min(max),
+            _ => hits.len(),
+        };
+        if checks_after_context
+            && (!opts.multiline || opts.invert_match)
+            && opts.max_count == Some(context_hit_count)
+            && let Some(last) = hits.last()
+        {
+            let start = last.idx + 1;
+            let end = index
+                .line_count()
+                .min(start.saturating_add(opts.after_context));
+            for idx in start..end {
+                if let Some(hit) = find_line_hit(&index, idx, matcher, opts)? {
+                    if let Some(rep) = json_replacement {
+                        replacements.push(line_replacements(
+                            matcher,
+                            index.line_text(idx),
+                            &hit.spans,
+                            rep,
+                        )?);
+                    }
+                    match_totals.0 += hit.spans.len() as u64;
+                    match_totals.1 += 1;
+                    hits.push(hit);
+                }
+            }
+        }
         Ok(Self {
             index,
             hits,
             match_totals,
+            context_hit_count,
             blocks,
             replacements,
         })
@@ -1340,7 +1386,10 @@ impl<'a> FileMatches<'a> {
             return Ok(());
         }
 
-        let match_indices: Vec<usize> = self.hits.iter().map(|h| h.idx).collect();
+        let match_indices: Vec<usize> = self.hits[..self.context_hit_count]
+            .iter()
+            .map(|hit| hit.idx)
+            .collect();
         let printed = expand_context_window(
             &match_indices,
             self.index.line_count(),
@@ -1675,6 +1724,26 @@ fn candidate_lines<'a>(
     )
 }
 
+fn find_line_hit(
+    index: &LineIndex<'_>,
+    idx: usize,
+    matcher: &SearchMatcher,
+    opts: &MatchOptions,
+) -> Result<Option<LineHit>> {
+    let line = index.line_text(idx);
+    let spans = if opts.invert_match {
+        if matcher.is_match(line)? {
+            return Ok(None);
+        }
+        Vec::new()
+    } else if opts.all_spans {
+        matcher.find_spans(line)?
+    } else {
+        matcher.find_first_span(line)?.into_iter().collect()
+    };
+    Ok((opts.invert_match || !spans.is_empty()).then_some(LineHit { idx, spans }))
+}
+
 /// Find selected lines and their spans in line-oriented or inverted mode.
 fn collect_hits(
     content: &str,
@@ -1729,16 +1798,8 @@ fn collect_hits(
     // per line, as ripgrep does.
     let mut out = Vec::new();
     let visit = |i: usize, out: &mut Vec<LineHit>| -> Result<bool> {
-        let spans = if opts.all_spans {
-            matcher.find_spans(index.line_text(i))?
-        } else {
-            matcher
-                .find_first_span(index.line_text(i))?
-                .into_iter()
-                .collect()
-        };
-        if !spans.is_empty() {
-            out.push(LineHit { idx: i, spans });
+        if let Some(hit) = find_line_hit(index, i, matcher, opts)? {
+            out.push(hit);
             if max.is_some_and(|m| out.len() >= m) {
                 return Ok(false);
             }

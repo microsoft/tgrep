@@ -2597,6 +2597,12 @@ fn stats_count_matches_independently_of_count_and_file_output() {
             (vec!["-c", "-m", "1"], (2, 1), Some("1")),
             (vec!["--count-matches", "-m", "1"], (2, 1), Some("2")),
             (vec!["-l", "-m", "1"], (2, 1), None),
+            (
+                vec!["--count-matches", "-m", "1", "-A", "2"],
+                (3, 2),
+                Some("3"),
+            ),
+            (vec!["-l", "-m", "1", "-A", "2"], (3, 2), None),
         ] {
             let output = tgrep()
                 .args(backend)
@@ -5465,6 +5471,35 @@ fn after_context_short_flag() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("fn main() {"));
     assert!(stdout.contains("println!"));
+}
+
+#[test]
+fn max_count_keeps_matches_in_final_after_context() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("matches.txt");
+    fs::write(&path, "before\nhit hit\nhit\nskip\nhit\n").unwrap();
+
+    tgrep()
+        .args(["--no-index", "-n", "-m1", "-C2", "hit"])
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout("1-before\n2:hit hit\n3:hit\n4-skip\n");
+}
+
+#[test]
+fn multiline_max_count_matches_cr_in_final_after_context() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("matches.txt");
+    fs::write(&path, "hit\r\nhit\r\nx\r\nhit\r\n").unwrap();
+
+    // Here `.` matches only the `\r`, which `-U` keeps in the searched text.
+    tgrep()
+        .args(["--no-index", "-n", "-U", "-m1", "-A2", "hit."])
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout("1:hit\n2:hit\n3-x\n");
 }
 
 #[test]
